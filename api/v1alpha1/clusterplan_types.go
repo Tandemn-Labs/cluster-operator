@@ -21,19 +21,100 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
-// ClusterPlanSpec defines the desired state of ClusterPlan
+// ClusterPlanSpec defines the desired state of ClusterPlan.
 type ClusterPlanSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	PlanID int64 `json:"plan-id"`
 
-	// foo is an example field of ClusterPlan. Edit clusterplan_types.go to remove/update
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	ClusterID string `json:"cluster-id"`
+
+	// Rank IDs are job-local, so both IDs identify a rank.
+	// +listType=map
+	// +listMapKey=job-id
+	// +listMapKey=rank-id
+	// +required
+	Ranks []RankSpec `json:"ranks"`
+}
+
+// RankSpec describes a job's placement and execution configuration.
+// +kubebuilder:validation:XValidation:rule="self.max__dash__chains >= self.min__dash__chains",message="max-chains must be greater than or equal to min-chains"
+type RankSpec struct {
+	// +kubebuilder:validation:Enum=online;batch
+	// +required
+	Type string `json:"type"`
+
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	JobID string `json:"job-id"`
+
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	RankID string `json:"rank-id"`
+
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	PoolID string `json:"pool-id"`
+
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	NodeTypeID string `json:"node-type-id"`
+
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Model string `json:"model"`
+
+	// A chain is one complete replica with the configured parallelism.
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	MinChains int32 `json:"min-chains"`
+
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	MaxChains int32 `json:"max-chains"`
+
+	// +required
+	Parallelism ParallelismSpec `json:"parallelism"`
+
+	// +required
+	Executors ExecutorSpec `json:"executors"`
+}
+
+// ParallelismSpec configures tensor and pipeline parallelism within each chain.
+type ParallelismSpec struct {
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	TP int32 `json:"tp"`
+
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	PP int32 `json:"pp"`
+
+	// Flag to indicate if the TP x PP chain needs to be on the same machine
+	// +required
+	SameNode bool `json:"same-node"`
+}
+
+// ExecutorSpec selects the inference engine and optional serving framework.
+type ExecutorSpec struct {
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Engine string `json:"engine"`
+
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	EngineVersion string `json:"engine-version"`
+
+	// Omit framework for direct engine execution.
+	// +kubebuilder:validation:MinLength=1
 	// +optional
-	Foo *string `json:"foo,omitempty"`
+	Framework string `json:"framework,omitempty"`
+
+	// Argument values must be strings, matching resource-map engine parameters.
+	// +optional
+	EngineArgs map[string]string `json:"engine-args,omitempty"`
 }
 
 // ClusterPlanStatus defines the observed state of ClusterPlan.

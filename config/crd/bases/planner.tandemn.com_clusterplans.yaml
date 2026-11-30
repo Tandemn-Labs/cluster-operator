@@ -39,10 +39,118 @@ spec:
           spec:
             description: spec defines the desired state of ClusterPlan
             properties:
-              foo:
-                description: foo is an example field of ClusterPlan. Edit clusterplan_types.go
-                  to remove/update
+              cluster-id:
+                minLength: 1
                 type: string
+              plan-id:
+                format: int64
+                minimum: 0
+                type: integer
+              ranks:
+                description: Rank IDs are job-local, so both IDs identify a rank.
+                items:
+                  description: RankSpec describes a job's placement and execution
+                    configuration.
+                  properties:
+                    executors:
+                      description: ExecutorSpec selects the inference engine and optional
+                        serving framework.
+                      properties:
+                        engine:
+                          minLength: 1
+                          type: string
+                        engine-args:
+                          additionalProperties:
+                            type: string
+                          description: Argument values must be strings, matching resource-map
+                            engine parameters.
+                          type: object
+                        engine-version:
+                          minLength: 1
+                          type: string
+                        framework:
+                          description: Omit framework for direct engine execution.
+                          minLength: 1
+                          type: string
+                      required:
+                      - engine
+                      - engine-version
+                      type: object
+                    job-id:
+                      minLength: 1
+                      type: string
+                    max-chains:
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    min-chains:
+                      description: A chain is one complete replica with the configured
+                        parallelism.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    model:
+                      minLength: 1
+                      type: string
+                    node-type-id:
+                      minLength: 1
+                      type: string
+                    parallelism:
+                      description: ParallelismSpec configures tensor and pipeline
+                        parallelism within each chain.
+                      properties:
+                        pp:
+                          format: int32
+                          minimum: 1
+                          type: integer
+                        same-node:
+                          description: Flag to indicate if the TP x PP chain needs
+                            to be on the same machine
+                          type: boolean
+                        tp:
+                          format: int32
+                          minimum: 1
+                          type: integer
+                      required:
+                      - pp
+                      - same-node
+                      - tp
+                      type: object
+                    pool-id:
+                      minLength: 1
+                      type: string
+                    rank-id:
+                      minLength: 1
+                      type: string
+                    type:
+                      enum:
+                      - online
+                      - batch
+                      type: string
+                  required:
+                  - executors
+                  - job-id
+                  - max-chains
+                  - min-chains
+                  - model
+                  - node-type-id
+                  - parallelism
+                  - pool-id
+                  - rank-id
+                  - type
+                  type: object
+                  x-kubernetes-validations:
+                  - message: max-chains must be greater than or equal to min-chains
+                    rule: self.max__dash__chains >= self.min__dash__chains
+                type: array
+                x-kubernetes-list-map-keys:
+                - job-id
+                - rank-id
+                x-kubernetes-list-type: map
+            required:
+            - cluster-id
+            - plan-id
+            - ranks
             type: object
           status:
             description: status defines the observed state of ClusterPlan

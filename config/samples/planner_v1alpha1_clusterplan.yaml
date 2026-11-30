@@ -6,4 +6,59 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: clusterplan-sample
 spec:
-  # TODO(user): Add fields here
+  plan-id: 3
+  cluster-id: gcp-us-east1-main
+  ranks:
+    - type: online
+      job-id: online-chat
+      rank-id: online-tp4-pp2
+      pool-id: default
+      node-type-id: g4-standard-384
+      model: Qwen/Qwen3-32B
+      min-chains: 1
+      max-chains: 5
+      parallelism:
+        tp: 4
+        pp: 2
+        same-node: false
+      executors:
+        engine: vllm
+        engine-version: "0.34"
+        framework: nvidia-dynamo
+        engine-args:
+          max-model-len: "32000"
+    - type: online
+      job-id: online-assistant
+      rank-id: online-tp8-pp1
+      pool-id: default
+      node-type-id: g4-standard-384
+      model: Qwen/Qwen3-14B
+      min-chains: 1
+      max-chains: 3
+      parallelism:
+        tp: 8
+        pp: 1
+        same-node: true
+      executors:
+        engine: vllm
+        engine-version: "0.34"
+        framework: nvidia-dynamo
+        engine-args:
+          max-model-len: "32000"
+    - type: batch
+      job-id: batch-summarization
+      rank-id: batch-tp2-pp4
+      pool-id: default
+      node-type-id: g4-standard-384
+      model: Qwen/Qwen3-8B
+      min-chains: 2
+      max-chains: 2
+      parallelism:
+        tp: 2
+        pp: 4
+        same-node: false
+      executors:
+        engine: vllm
+        engine-version: "0.34"
+        engine-args:
+          max-model-len: "32000"
