@@ -83,6 +83,7 @@ type RankSpec struct {
 }
 
 // ParallelismSpec configures tensor and pipeline parallelism within each chain.
+// +kubebuilder:validation:XValidation:rule="self.same__dash__node || self.pp > 1",message="same-node=false requires pp greater than 1"
 type ParallelismSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +required
@@ -112,6 +113,7 @@ type ExecutorSpec struct {
 	// +optional
 	Framework string `json:"framework,omitempty"`
 
+	// Argument keys are long flag names without "--". Empty values represent bare flags.
 	// Argument values must be strings, matching resource-map engine parameters.
 	// +optional
 	EngineArgs map[string]string `json:"engine-args,omitempty"`
@@ -119,25 +121,52 @@ type ExecutorSpec struct {
 
 // ClusterPlanStatus defines the observed state of ClusterPlan.
 type ClusterPlanStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// +optional
+	ObservedGeneration int64 `json:"observed-generation,omitempty"`
 
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
+	// Ranks retains the initial profile resolution so recovery cannot change a rank's execution configuration.
+	// +listType=map
+	// +listMapKey=job-id
+	// +listMapKey=rank-id
+	// +optional
+	Ranks []RankStatus `json:"ranks,omitempty"`
 
-	// conditions represent the current state of the ClusterPlan resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
-	//
-	// Standard condition types include:
-	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
-	//
-	// The status of each condition is one of True, False, or Unknown.
+	// Conditions distinguish Applied (resources accepted) from Ready (Dynamo reports ready).
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// RankStatus records the immutable execution identity and resolved profile of a rank.
+type RankStatus struct {
+	// +required
+	JobID string `json:"job-id"`
+	// +required
+	RankID string `json:"rank-id"`
+	// +required
+	ExecutionHash string `json:"execution-hash"`
+	// +required
+	ProfileName string `json:"profile-name"`
+	// +required
+	ProfileGeneration int64 `json:"profile-generation"`
+	// Profile is a snapshot, including for pre-installed defaults that may later be upgraded.
+	// +required
+	Profile InferenceProfileSpec `json:"profile"`
+	// +required
+	Resource RankResourceReference `json:"resource"`
+}
+
+// RankResourceReference identifies the downstream resource owned by a rank.
+type RankResourceReference struct {
+	// +required
+	APIVersion string `json:"api-version"`
+	// +required
+	Kind string `json:"kind"`
+	// +required
+	Namespace string `json:"namespace"`
+	// +required
+	Name string `json:"name"`
 }
 
 // +kubebuilder:object:root=true

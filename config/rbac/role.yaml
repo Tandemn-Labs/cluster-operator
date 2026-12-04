@@ -5,16 +5,24 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
-  - planner.tandemn.com
+  - nvidia.com
   resources:
-  - clusterplans
+  - dynamographdeployments
   verbs:
   - create
   - delete
   - get
   - list
   - patch
-  - update
+  - watch
+- apiGroups:
+  - planner.tandemn.com
+  resources:
+  - clusterplans
+  - inferenceprofiles
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - planner.tandemn.com

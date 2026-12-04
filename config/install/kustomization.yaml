@@ -1,0 +1,4 @@
+# Profiles use the workload namespace and well-known names, independent of manager transforms.
+resources:
+- ../default
+- ../profiles

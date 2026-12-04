@@ -23,7 +23,7 @@ spec:
         same-node: false
       executors:
         engine: vllm
-        engine-version: "0.34"
+        engine-version: "0.33.0"
         framework: nvidia-dynamo
         engine-args:
           max-model-len: "32000"
@@ -41,24 +41,7 @@ spec:
         same-node: true
       executors:
         engine: vllm
-        engine-version: "0.34"
+        engine-version: "0.33.0"
         framework: nvidia-dynamo
-        engine-args:
-          max-model-len: "32000"
-    - type: batch
-      job-id: batch-summarization
-      rank-id: batch-tp2-pp4
-      pool-id: default
-      node-type-id: g4-standard-384
-      model: Qwen/Qwen3-8B
-      min-chains: 2
-      max-chains: 2
-      parallelism:
-        tp: 2
-        pp: 4
-        same-node: false
-      executors:
-        engine: vllm
-        engine-version: "0.34"
         engine-args:
           max-model-len: "32000"

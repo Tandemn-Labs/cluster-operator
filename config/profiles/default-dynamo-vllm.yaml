@@ -1,0 +1,22 @@
+apiVersion: planner.tandemn.com/v1alpha1
+kind: InferenceProfile
+metadata:
+  name: default-dynamo-vllm
+  namespace: default
+spec:
+  framework: nvidia-dynamo
+  engine: vllm
+  engine-version: "0.33.0"
+  dynamo:
+    runtime-version: "1.7.0"
+    frontend:
+      image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+    worker:
+      image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+      resources:
+        requests:
+          ephemeral-storage: 2Gi
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule

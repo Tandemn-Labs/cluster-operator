@@ -21,18 +21,26 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/yaml"
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
+	"github.com/Tandemn-Labs/cluster-operator/test/utils"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -40,12 +48,15 @@ import (
 // http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
 
 var (
-	ctx       context.Context
-	cancel    context.CancelFunc
-	testEnv   *envtest.Environment
-	cfg       *rest.Config
-	k8sClient client.Client
+	ctx         context.Context
+	cancel      context.CancelFunc
+	testEnv     *envtest.Environment
+	cfg         *rest.Config
+	k8sClient   client.Client
+	managerDone chan error
 )
+
+const testNamespace = "default"
 
 func TestControllers(t *testing.T) {
 	RegisterFailHandler(Fail)
@@ -61,12 +72,15 @@ var _ = BeforeSuite(func() {
 	var err error
 	err = plannerv1alpha1.AddToScheme(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
+	Expect(dynamov1beta1.AddToScheme(scheme.Scheme)).To(Succeed())
 
 	// +kubebuilder:scaffold:scheme
 
 	By("bootstrapping test environment")
+	dynamoCRD, err := utils.DynamoCRDPath()
+	Expect(err).NotTo(HaveOccurred())
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases"), dynamoCRD},
 		ErrorIfCRDPathMissing: true,
 	}
 
@@ -83,13 +97,62 @@ var _ = BeforeSuite(func() {
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
+
+	managerConfig := controllerConfig()
+	manager, err := ctrl.NewManager(managerConfig, ctrl.Options{
+		Scheme: scheme.Scheme, Metrics: metricsserver.Options{BindAddress: "0"},
+	})
+	Expect(err).NotTo(HaveOccurred())
+	reconciler := &ClusterPlanReconciler{
+		Client: manager.GetClient(), Scheme: scheme.Scheme, WorkloadNamespace: testNamespace,
+	}
+	Expect(reconciler.SetupWithManager(manager)).To(Succeed())
+	managerDone = make(chan error, 1)
+	go func() {
+		managerDone <- manager.Start(ctx)
+	}()
+	syncCtx, stopSync := context.WithTimeout(ctx, 30*time.Second)
+	defer stopSync()
+	Expect(manager.GetCache().WaitForCacheSync(syncCtx)).To(BeTrue())
+	SetDefaultEventuallyTimeout(15 * time.Second)
+	SetDefaultEventuallyPollingInterval(50 * time.Millisecond)
 })
+
+func controllerConfig() *rest.Config {
+	roleData, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	Expect(err).NotTo(HaveOccurred())
+	var role rbacv1.ClusterRole
+	Expect(yaml.UnmarshalStrict(roleData, &role)).To(Succeed())
+	Expect(k8sClient.Create(ctx, &role)).To(Succeed())
+	account := &corev1.ServiceAccount{Name: "controller-test", Namespace: testNamespace}
+	Expect(k8sClient.Create(ctx, account)).To(Succeed())
+	binding := &rbacv1.ClusterRoleBinding{
+		Name: "controller-test",
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role.Name,
+		},
+		Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: account.Name, Namespace: account.Namespace}},
+	}
+	Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+	config := rest.CopyConfig(cfg)
+	config.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:default:controller-test",
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:default", "system:authenticated"},
+	}
+	return config
+}
 
 var _ = AfterSuite(func() {
 	By("tearing down the test environment")
-	cancel()
-	err := testEnv.Stop()
-	Expect(err).NotTo(HaveOccurred())
+	if cancel != nil {
+		cancel()
+	}
+	if managerDone != nil {
+		Eventually(managerDone, 15*time.Second).Should(Receive(Succeed()))
+	}
+	if testEnv != nil && cfg != nil {
+		Expect(testEnv.Stop()).To(Succeed())
+	}
 })
 
 // getFirstFoundEnvTestBinaryDir locates the first binary in the specified path.

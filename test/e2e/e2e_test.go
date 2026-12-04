@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026.
@@ -27,8 +26,13 @@ import (
 	"path/filepath"
 	"time"
 
+	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
+	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/Tandemn-Labs/cluster-operator/test/utils"
 )
@@ -68,6 +72,17 @@ var _ = Describe("Manager", Ordered, func() {
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
+		By("installing the pinned upstream DGD schema")
+		dynamoCRD, err := utils.DynamoCRDPath()
+		Expect(err).NotTo(HaveOccurred())
+		cmd = exec.Command("kubectl", "apply", "--server-side", "-f", dynamoCRD)
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+		cmd = exec.Command("kubectl", "wait", "--for=condition=Established", "--timeout=60s",
+			"crd/dynamographdeployments.nvidia.com")
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
 		By("deploying the controller-manager")
 		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
 		_, err = utils.Run(cmd)
@@ -91,6 +106,9 @@ var _ = Describe("Manager", Ordered, func() {
 
 		By("removing manager namespace")
 		cmd = exec.Command("kubectl", "delete", "ns", namespace)
+		_, _ = utils.Run(cmd)
+
+		cmd = exec.Command("kubectl", "delete", "crd", "dynamographdeployments.nvidia.com", "--ignore-not-found")
 		_, _ = utils.Run(cmd)
 	})
 
@@ -226,7 +244,8 @@ var _ = Describe("Manager", Ordered, func() {
 							"image": "curlimages/curl:latest",
 							"command": ["/bin/sh", "-c"],
 							"args": [
-								"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
+								"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' `+
+					`https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
 							],
 							"securityContext": {
 								"readOnlyRootFilesystem": true,
@@ -268,6 +287,64 @@ var _ = Describe("Manager", Ordered, func() {
 			Eventually(verifyMetricsAvailable, 2*time.Minute).Should(Succeed())
 		})
 
+		It("creates both layouts, scales without replacement, prunes ranks and garbage-collects the plan", func() {
+			const planName = "clusterplan-sample"
+			DeferCleanup(func() {
+				_, _ = utils.Run(exec.Command("kubectl", "delete", "clusterplan", planName, "--ignore-not-found"))
+			})
+			_, err := utils.Run(exec.Command("kubectl", "apply", "-f",
+				"config/samples/planner_v1alpha1_clusterplan.yaml"))
+			Expect(err).NotTo(HaveOccurred())
+
+			var plan plannerv1alpha1.ClusterPlan
+			Eventually(func(g Gomega) {
+				output, err := utils.Run(exec.Command("kubectl", "get", "clusterplan", planName, "-o", "json"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(json.Unmarshal([]byte(output), &plan)).To(Succeed())
+				condition := meta.FindStatusCondition(plan.Status.Conditions, "Applied")
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Status).To(Equal(metav1.ConditionTrue), "%s", condition.Message)
+				g.Expect(condition.ObservedGeneration).To(Equal(plan.Generation))
+				g.Expect(plan.Status.Ranks).To(HaveLen(2))
+			}).Should(Succeed())
+
+			firstName := plan.Status.Ranks[0].Resource.Name
+			secondName := plan.Status.Ranks[1].Resource.Name
+			before := readDGD(firstName)
+			Expect(before.Spec.Components).To(HaveLen(2))
+			Expect(before.GetComponentByName("worker").Multinode.NodeCount).To(Equal(int32(2)))
+			Expect(readDGD(secondName).GetComponentByName("worker").Multinode).To(BeNil())
+
+			patch := `[{"op":"replace","path":"/spec/plan-id","value":4},` +
+				`{"op":"replace","path":"/spec/ranks/0/min-chains","value":2}]`
+			_, err = utils.Run(exec.Command("kubectl", "patch", "clusterplan", planName, "--type=json", "-p", patch))
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				output, err := utils.Run(exec.Command("kubectl", "get", "dgd", firstName, "-n", "default", "-o", "json"))
+				g.Expect(err).NotTo(HaveOccurred())
+				var after dynamov1beta1.DynamoGraphDeployment
+				g.Expect(json.Unmarshal([]byte(output), &after)).To(Succeed())
+				g.Expect(after.UID).To(Equal(before.UID))
+				expected := before.DeepCopy()
+				expected.GetComponentByName("worker").Replicas = new(int32(2))
+				g.Expect(equality.Semantic.DeepEqual(after.Spec, expected.Spec)).To(BeTrue())
+			}).Should(Succeed())
+
+			_, err = utils.Run(exec.Command("kubectl", "patch", "clusterplan", planName, "--type=json",
+				"-p", `[{"op":"remove","path":"/spec/ranks/1"}]`))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = utils.Run(exec.Command("kubectl", "wait", "--for=delete", "dgd/"+secondName,
+				"-n", "default", "--timeout=60s"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(readDGD(firstName).UID).To(Equal(before.UID))
+
+			_, err = utils.Run(exec.Command("kubectl", "delete", "clusterplan", planName))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = utils.Run(exec.Command("kubectl", "wait", "--for=delete", "dgd/"+firstName,
+				"-n", "default", "--timeout=60s"))
+			Expect(err).NotTo(HaveOccurred())
+		})
+
 		// +kubebuilder:scaffold:e2e-webhooks-checks
 
 		// TODO: Customize the e2e test suite with scenarios specific to your project.
@@ -281,6 +358,14 @@ var _ = Describe("Manager", Ordered, func() {
 		// ))
 	})
 })
+
+func readDGD(name string) *dynamov1beta1.DynamoGraphDeployment {
+	output, err := utils.Run(exec.Command("kubectl", "get", "dgd", name, "-n", "default", "-o", "json"))
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	deployment := &dynamov1beta1.DynamoGraphDeployment{}
+	ExpectWithOffset(1, json.Unmarshal([]byte(output), deployment)).To(Succeed())
+	return deployment
+}
 
 // serviceAccountToken returns a token for the specified service account in the given namespace.
 // It uses the Kubernetes TokenRequest API to generate a token by directly sending a request

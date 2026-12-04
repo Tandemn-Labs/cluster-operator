@@ -3,6 +3,7 @@
 # It should be run by config/default
 resources:
 - bases/planner.tandemn.com_clusterplans.yaml
+- bases/planner.tandemn.com_inferenceprofiles.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

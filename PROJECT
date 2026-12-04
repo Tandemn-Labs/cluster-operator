@@ -17,4 +17,12 @@ resources:
   kind: ClusterPlan
   path: github.com/Tandemn-Labs/cluster-operator/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+  controller: false
+  domain: tandemn.com
+  group: planner
+  kind: InferenceProfile
+  path: github.com/Tandemn-Labs/cluster-operator/api/v1alpha1
+  version: v1alpha1
 version: "3"

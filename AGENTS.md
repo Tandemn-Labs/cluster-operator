@@ -20,3 +20,5 @@ Context about Tandemn software is at tandemn.md
 ## Repo-specific guide
 
 This repo is for Tandemn's per-cluster Kubernetes operator. The main CRD that this operator will reconcile is ClusterPlan, and the operator will reconcile this into inference framework CRDs (e.g. Dynamo DGD, AIBrix StormService) or direct engine Pod / Deployments. There are 2 key responsibilities for this operator - (1) Reconcile ClusterPlan into inference-related resources; (2) Produce the ClusterResourceMap type and submit it to the control plane's resource map service periodically.
+
+There are some semantics in ClusterPlan worth noting. A rank is a specific engine + GPU configuration, and chains within a rank are homogenerous. A job can be served by multiple heterogeneous ranks. Across ClusterPlan generations, stable (job-id + rank-id) indicates that the rank is left untouched, and the downstream resources should not be re-made (only possible changes are in replica, not execution config).
