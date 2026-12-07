@@ -221,7 +221,7 @@ func (r *ClusterPlanReconciler) applyRank(
 		return false, fmt.Errorf("resource %s is still terminating", key)
 	}
 	before := existing.DeepCopyObject().(client.Object)
-	changed, err := rank.adapter.SetReplicas(existing, rank.spec.MinChains, rank.spec.MaxChains)
+	changed, err := rank.adapter.SetReplicas(existing, rank.spec)
 	if err != nil {
 		return false, err
 	}

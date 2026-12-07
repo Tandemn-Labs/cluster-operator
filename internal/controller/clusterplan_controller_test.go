@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -101,12 +102,20 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		waitPlanCondition(plan, "Ready", metav1.ConditionTrue)
 	})
 
-	It("updates only planner bounds and preserves autoscaler-owned replicas across plan revisions", func() {
+	It("uses rank-derived planner bounds and preserves worker settings across plan revisions", func() {
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 		before := getDeployment(plan, plan.Spec.Ranks[0])
 		autoscaled := before.DeepCopy()
-		autoscaled.GetComponentByName("worker").Replicas = new(int32(4))
+		worker := autoscaled.GetComponentByName("worker")
+		worker.Replicas = new(int32(4))
+		worker.Multinode = &dynamov1beta1.MultinodeSpec{NodeCount: 3}
+		container := &worker.PodTemplate.Spec.Containers[0]
+		container.Resources.Requests[inference.GPUResource] = resource.MustParse("1")
+		container.Resources.Limits[inference.GPUResource] = resource.MustParse("1")
+		container.Args = []string{
+			"--model", plan.Spec.Ranks[0].Model, "--tensor-parallel-size", "1", "--pipeline-parallel-size", "3",
+		}
 		Expect(k8sClient.Patch(ctx, autoscaled, client.MergeFrom(before))).To(Succeed())
 		before = autoscaled
 		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {

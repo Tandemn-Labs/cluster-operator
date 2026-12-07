@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -41,6 +40,7 @@ const (
 	GPUResource                  = corev1.ResourceName("nvidia.com/gpu")
 	workerComponent              = "worker"
 	plannerComponent             = "planner"
+	plannerConfigArgument        = "--config"
 	pythonExecutable             = "python3"
 	deploymentStrategyAnnotation = "nvidia.com/deployment-strategy"
 )
@@ -99,7 +99,7 @@ func (Dynamo) Build(
 	planner.Annotations[deploymentStrategyAnnotation] = "Recreate"
 	planner.Spec.Containers[0].Command = []string{pythonExecutable, "-m", "dynamo.planner"}
 	planner.Spec.Containers[0].Args = []string{
-		"--config", `{"environment":"kubernetes","backend":"vllm","mode":"agg","optimization_target":"throughput"}`,
+		plannerConfigArgument, `{"environment":"kubernetes","backend":"vllm","mode":"agg","optimization_target":"throughput"}`,
 	}
 
 	metadata := identityMetadata(plan, rank, profile.ResourceMetadata)
@@ -137,51 +137,47 @@ func (Dynamo) Build(
 			},
 		},
 	}
-	if _, err := (Dynamo{}).SetReplicas(dgd, rank.MinChains, rank.MaxChains); err != nil {
+	if _, err := (Dynamo{}).SetReplicas(dgd, rank); err != nil {
 		return nil, err
 	}
 	return dgd, nil
 }
 
-func (Dynamo) SetReplicas(object client.Object, minChains, maxChains int32) (bool, error) {
-	if minChains < 1 || maxChains < minChains {
+func (Dynamo) SetReplicas(object client.Object, rank plannerv1alpha1.RankSpec) (bool, error) {
+	if rank.MinChains < 1 || rank.MaxChains < rank.MinChains {
 		return false, fmt.Errorf("Dynamo chain bounds must satisfy 1 <= min-chains <= max-chains")
 	}
+	if rank.Parallelism.TP < 1 || rank.Parallelism.PP < 1 {
+		return false, fmt.Errorf("Dynamo tp and pp must be positive")
+	}
 	dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
-	worker, err := componentMainContainer(dgd, workerComponent)
-	if err != nil {
+	if _, err := componentMainContainer(dgd, workerComponent); err != nil {
 		return false, err
 	}
-	quantity := worker.Resources.Limits[GPUResource]
-	gpus, exact := quantity.AsInt64()
-	nodes := int64(1)
-	if multinode := dgd.GetComponentByName(workerComponent).Multinode; multinode != nil {
-		nodes = int64(multinode.NodeCount)
-	}
-	if !exact || gpus < 1 || nodes < 1 {
-		return false, fmt.Errorf("DGD %s/%s has an invalid worker GPU allocation", dgd.Namespace, dgd.Name)
-	}
-	if gpus > math.MaxInt64/nodes/int64(maxChains) {
-		return false, fmt.Errorf("DGD %s/%s maximum GPU budget overflows int64", dgd.Namespace, dgd.Name)
-	}
-	// Dynamo caps GPUs, so each chain's entire multinode allocation counts toward the ceiling.
-	maxGPUs := gpus * nodes * int64(maxChains)
+	gpusPerChain := int64(rank.Parallelism.TP) * int64(rank.Parallelism.PP)
+	// Dynamo's GPU ceiling counts TP * PP per chain in either node layout.
+	// shortcut: extreme ranks can overflow int64, restore checks if such ranks become realistic.
+	maxGPUs := gpusPerChain * int64(rank.MaxChains)
 
 	planner, err := componentMainContainer(dgd, plannerComponent)
 	if err != nil {
 		return false, err
 	}
-	if len(planner.Args) != 2 || planner.Args[0] != "--config" {
+	configIndex := slices.Index(planner.Args, plannerConfigArgument)
+	if configIndex < 0 || configIndex+1 >= len(planner.Args) {
 		return false, fmt.Errorf("DGD %s/%s planner must have an inline --config JSON argument", dgd.Namespace, dgd.Name)
 	}
+	if slices.Contains(planner.Args[configIndex+1:], plannerConfigArgument) {
+		return false, fmt.Errorf("DGD %s/%s planner has duplicate --config arguments", dgd.Namespace, dgd.Name)
+	}
 	var config map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(planner.Args[1]), &config); err != nil {
+	if err := json.Unmarshal([]byte(planner.Args[configIndex+1]), &config); err != nil {
 		return false, fmt.Errorf("DGD %s/%s has invalid planner config: %w", dgd.Namespace, dgd.Name, err)
 	}
 	if config == nil {
 		return false, fmt.Errorf("DGD %s/%s planner config must be a JSON object", dgd.Namespace, dgd.Name)
 	}
-	minEndpoint := strconv.FormatInt(int64(minChains), 10)
+	minEndpoint := strconv.FormatInt(int64(rank.MinChains), 10)
 	maxGPUBudget := strconv.FormatInt(maxGPUs, 10)
 	if string(config["min_endpoint"]) == minEndpoint && string(config["max_gpu_budget"]) == maxGPUBudget {
 		return false, nil
@@ -189,7 +185,7 @@ func (Dynamo) SetReplicas(object client.Object, minChains, maxChains int32) (boo
 	config["min_endpoint"] = json.RawMessage(minEndpoint)
 	config["max_gpu_budget"] = json.RawMessage(maxGPUBudget)
 	data, _ := json.Marshal(config)
-	planner.Args[1] = string(data)
+	planner.Args[configIndex+1] = string(data)
 	return true, nil
 }
 

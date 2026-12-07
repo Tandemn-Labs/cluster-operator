@@ -31,12 +31,14 @@ const (
 	RankAnnotation  = "planner.tandemn.com/rank-id"
 )
 
-// Adapter renders a rank and updates its replica count after the resource exists.
+// Adapter renders a rank and updates its scaling settings after the resource exists.
 // min-chains = max-chains imply a fixed chain count, mainly used for batch execution.
 type Adapter interface {
 	DefaultProfileName() string
 	Build(*plannerv1alpha1.ClusterPlan, plannerv1alpha1.RankSpec, *plannerv1alpha1.InferenceProfileSpec) (client.Object, error)
-	SetReplicas(object client.Object, minChains, maxChains int32) (changed bool, err error)
+	// SetReplicas derives scaling settings from rank while preserving execution configuration
+	// and externally managed replica counts.
+	SetReplicas(object client.Object, rank plannerv1alpha1.RankSpec) (changed bool, err error)
 	Ready(client.Object) bool
 }
 

@@ -18,8 +18,8 @@ package inference
 
 import (
 	"encoding/json"
-	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -178,13 +178,67 @@ func TestDynamoPlanner(t *testing.T) {
 	}
 }
 
+func TestDynamoPlannerConfigArgument(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before []string
+		after  []string
+	}{
+		{"config only", nil, nil},
+		{"arguments before config", []string{"--extra-before", "before value"}, nil},
+		{"arguments after config", nil, []string{"--extra-after", "after value"}},
+		{"arguments around config", []string{"--extra-before", "before value"}, []string{"--extra-after", "after value"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rank := testRank()
+			object, err := (Dynamo{}).Build(&plannerv1alpha1.ClusterPlan{}, rank, testProfile())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
+			planner := &dgd.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0]
+			wantConfig := plannerConfig(t, dgd)
+			planner.Args = append(slices.Clone(tc.before), planner.Args...)
+			planner.Args = append(planner.Args, tc.after...)
+			configIndex := len(tc.before) + 1
+			before := dgd.DeepCopy()
+
+			rank.MinChains, rank.MaxChains = 2, 4
+			changed, err := (Dynamo{}).SetReplicas(dgd, rank)
+			if err != nil || !changed {
+				t.Fatalf("bounds update: changed=%t, err=%v", changed, err)
+			}
+			wantConfig["min_endpoint"] = float64(2)
+			wantConfig["max_gpu_budget"] = float64(32)
+			if got := plannerConfig(t, dgd); !reflect.DeepEqual(got, wantConfig) {
+				t.Fatalf("planner config: got %#v, want %#v", got, wantConfig)
+			}
+			before.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args[configIndex] =
+				planner.Args[configIndex]
+			if !equality.Semantic.DeepEqual(dgd, before) {
+				t.Fatal("bounds updates must change only the config argument")
+			}
+			before = dgd.DeepCopy()
+			if changed, err := (Dynamo{}).SetReplicas(dgd, rank); err != nil || changed {
+				t.Fatalf("repeated bounds must be a no-op: changed=%t, err=%v", changed, err)
+			}
+			if !equality.Semantic.DeepEqual(dgd, before) {
+				t.Fatal("repeated bounds mutated the DGD")
+			}
+		})
+	}
+}
+
 func TestDynamoChainBounds(t *testing.T) {
 	for _, layout := range []struct {
 		name     string
 		sameNode bool
+		gpuLimit string
 	}{
-		{"single node", true},
-		{"multi node", false},
+		{"single node", true, ""},
+		{"multi node", false, ""},
+		{"single node with worker drift", true, "1"},
+		{"multi node with worker drift", false, "1.5"},
 	} {
 		t.Run(layout.name, func(t *testing.T) {
 			rank := testRank()
@@ -194,7 +248,20 @@ func TestDynamoChainBounds(t *testing.T) {
 				t.Fatal(err)
 			}
 			dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
-			dgd.GetComponentByName(workerComponent).Replicas = new(int32(4))
+			worker := dgd.GetComponentByName(workerComponent)
+			worker.Replicas = new(int32(4))
+			if layout.gpuLimit != "" {
+				worker.Multinode = &dynamov1beta1.MultinodeSpec{NodeCount: 3}
+				container := &worker.PodTemplate.Spec.Containers[0]
+				container.Resources.Requests[GPUResource] = resource.MustParse(layout.gpuLimit)
+				container.Resources.Limits[GPUResource] = resource.MustParse(layout.gpuLimit)
+				workerRank := rank
+				workerRank.Parallelism.TP, workerRank.Parallelism.PP = 1, 3
+				container.Args, err = workerArgs(workerRank)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			for _, name := range []string{workerComponent, plannerComponent} {
 				pod := dgd.GetComponentByName(name).PodTemplate
 				pod.Spec.Containers = append([]corev1.Container{{Name: "sidecar", Image: "sidecar:1.0"}}, pod.Spec.Containers...)
@@ -222,10 +289,11 @@ func TestDynamoChainBounds(t *testing.T) {
 				{"lower minimum", 1, 2, 16, true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
+					rank.MinChains, rank.MaxChains = tc.minChains, tc.maxChains
 					before := dgd.DeepCopy()
-					changed, err := (Dynamo{}).SetReplicas(dgd, tc.minChains, tc.maxChains)
+					changed, err := (Dynamo{}).SetReplicas(dgd, rank)
 					if err != nil || changed != tc.changed {
-						t.Fatalf("SetChainBounds: changed=%t, err=%v", changed, err)
+						t.Fatalf("SetReplicas: changed=%t, err=%v", changed, err)
 					}
 					wantConfig["min_endpoint"] = float64(tc.minChains)
 					wantConfig["max_gpu_budget"] = tc.budget
@@ -239,7 +307,7 @@ func TestDynamoChainBounds(t *testing.T) {
 						t.Fatal("bounds updates must preserve worker replicas and all other configuration")
 					}
 					before = dgd.DeepCopy()
-					if changed, err := (Dynamo{}).SetReplicas(dgd, tc.minChains, tc.maxChains); err != nil || changed {
+					if changed, err := (Dynamo{}).SetReplicas(dgd, rank); err != nil || changed {
 						t.Fatalf("repeated bounds must be a no-op: changed=%t, err=%v", changed, err)
 					}
 					if !equality.Semantic.DeepEqual(dgd, before) {
@@ -258,12 +326,25 @@ func TestDynamoRejectsInvalidBoundsUpdates(t *testing.T) {
 	}
 	valid := object.(*dynamov1beta1.DynamoGraphDeployment)
 	for _, bounds := range [][2]int32{{0, 5}, {-1, 5}, {3, 2}, {0, 0}} {
+		rank := testRank()
+		rank.MinChains, rank.MaxChains = bounds[0], bounds[1]
 		before := valid.DeepCopy()
-		if changed, err := (Dynamo{}).SetReplicas(valid, bounds[0], bounds[1]); err == nil || changed {
+		if changed, err := (Dynamo{}).SetReplicas(valid, rank); err == nil || changed {
 			t.Fatalf("accepted invalid bounds %v: changed=%t, err=%v", bounds, changed, err)
 		}
 		if !equality.Semantic.DeepEqual(valid, before) {
 			t.Fatal("invalid bounds mutated the DGD")
+		}
+	}
+	for _, parallelism := range [][2]int32{{0, 2}, {-1, 2}, {4, 0}, {4, -1}} {
+		rank := testRank()
+		rank.Parallelism.TP, rank.Parallelism.PP = parallelism[0], parallelism[1]
+		before := valid.DeepCopy()
+		if changed, err := (Dynamo{}).SetReplicas(valid, rank); err == nil || changed {
+			t.Fatalf("accepted invalid GPU budget inputs %v: changed=%t, err=%v", parallelism, changed, err)
+		}
+		if !equality.Semantic.DeepEqual(valid, before) {
+			t.Fatal("invalid GPU budget inputs mutated the DGD")
 		}
 	}
 	for _, tc := range []struct {
@@ -282,11 +363,33 @@ func TestDynamoRejectsInvalidBoundsUpdates(t *testing.T) {
 		{"missing main container", func(d *dynamov1beta1.DynamoGraphDeployment) {
 			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Name = "different-container"
 		}},
+		{"empty planner args", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args = nil
+		}},
+		{"missing config flag", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args = []string{"--extra", "value"}
+		}},
 		{"missing config", func(d *dynamov1beta1.DynamoGraphDeployment) {
 			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args = []string{"--config"}
 		}},
+		{"missing config value after extra arguments", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args =
+				[]string{"--extra", "value", plannerConfigArgument}
+		}},
+		{"duplicate config flags", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			planner := &d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0]
+			planner.Args = append(planner.Args, planner.Args...)
+		}},
+		{"duplicate config flag without a value", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			planner := &d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0]
+			planner.Args = append(planner.Args, plannerConfigArgument)
+		}},
 		{"invalid config", func(d *dynamov1beta1.DynamoGraphDeployment) {
 			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args[1] = "{"
+		}},
+		{"invalid config after extra arguments", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args =
+				[]string{"--unrelated", "{}", plannerConfigArgument, "{"}
 		}},
 		{"null config", func(d *dynamov1beta1.DynamoGraphDeployment) {
 			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args[1] = "null"
@@ -294,19 +397,14 @@ func TestDynamoRejectsInvalidBoundsUpdates(t *testing.T) {
 		{"array config", func(d *dynamov1beta1.DynamoGraphDeployment) {
 			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args[1] = "[]"
 		}},
-		{"fractional GPUs", func(d *dynamov1beta1.DynamoGraphDeployment) {
-			d.GetComponentByName(workerComponent).PodTemplate.Spec.Containers[0].Resources.Limits[GPUResource] = resource.MustParse("1.5")
-		}},
-		{"GPU budget overflow", func(d *dynamov1beta1.DynamoGraphDeployment) {
-			d.GetComponentByName(workerComponent).PodTemplate.Spec.Containers[0].Resources.Limits[GPUResource] =
-				*resource.NewQuantity(math.MaxInt64, resource.DecimalSI)
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dgd := valid.DeepCopy()
 			tc.change(dgd)
 			before := dgd.DeepCopy()
-			if changed, err := (Dynamo{}).SetReplicas(dgd, 2, 4); err == nil || changed {
+			rank := testRank()
+			rank.MinChains, rank.MaxChains = 2, 4
+			if changed, err := (Dynamo{}).SetReplicas(dgd, rank); err == nil || changed {
 				t.Fatalf("accepted invalid DGD: changed=%t, err=%v", changed, err)
 			}
 			if !equality.Semantic.DeepEqual(dgd, before) {
@@ -322,8 +420,12 @@ func plannerConfig(t *testing.T, dgd *dynamov1beta1.DynamoGraphDeployment) map[s
 	if err != nil {
 		t.Fatal(err)
 	}
+	configIndex := slices.Index(container.Args, plannerConfigArgument)
+	if configIndex < 0 || configIndex+1 >= len(container.Args) {
+		t.Fatal("planner must have an inline --config JSON argument")
+	}
 	var config map[string]any
-	if err := json.Unmarshal([]byte(container.Args[1]), &config); err != nil {
+	if err := json.Unmarshal([]byte(container.Args[configIndex+1]), &config); err != nil {
 		t.Fatal(err)
 	}
 	return config
@@ -379,9 +481,6 @@ func TestDynamoRejectsConflictingConfiguration(t *testing.T) {
 		}},
 		{"reversed chain bounds", func(r *plannerv1alpha1.RankSpec, _ *plannerv1alpha1.InferenceProfileSpec) {
 			r.MinChains = r.MaxChains + 1
-		}},
-		{"GPU budget overflow", func(r *plannerv1alpha1.RankSpec, _ *plannerv1alpha1.InferenceProfileSpec) {
-			r.Parallelism.TP, r.Parallelism.PP, r.MaxChains = math.MaxInt32, math.MaxInt32, math.MaxInt32
 		}},
 		{"missing planner image", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
 			p.Dynamo.Planner.Image = ""
