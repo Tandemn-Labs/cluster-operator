@@ -287,7 +287,7 @@ var _ = Describe("Manager", Ordered, func() {
 			Eventually(verifyMetricsAvailable, 2*time.Minute).Should(Succeed())
 		})
 
-		It("creates both layouts, scales without replacement, prunes ranks and garbage-collects the plan", func() {
+		It("creates both layouts, updates bounds without replacement, prunes ranks and garbage-collects the plan", func() {
 			const planName = "clusterplan-sample"
 			DeferCleanup(func() {
 				_, _ = utils.Run(exec.Command("kubectl", "delete", "clusterplan", planName, "--ignore-not-found"))
@@ -311,12 +311,22 @@ var _ = Describe("Manager", Ordered, func() {
 			firstName := plan.Status.Ranks[0].Resource.Name
 			secondName := plan.Status.Ranks[1].Resource.Name
 			before := readDGD(firstName)
-			Expect(before.Spec.Components).To(HaveLen(2))
+			Expect(before.Spec.Components).To(HaveLen(3))
+			Expect(before.GetComponentByName("planner").ComponentType).To(Equal(dynamov1beta1.ComponentTypePlanner))
+			Expect(before.GetComponentByName("worker").ScalingAdapter).NotTo(BeNil())
 			Expect(before.GetComponentByName("worker").Multinode.NodeCount).To(Equal(int32(2)))
 			Expect(readDGD(secondName).GetComponentByName("worker").Multinode).To(BeNil())
+			var expectedConfig map[string]any
+			Expect(json.Unmarshal([]byte(before.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Args[1]),
+				&expectedConfig)).To(Succeed())
+			Expect(expectedConfig["min_endpoint"]).To(Equal(float64(1)))
+			Expect(expectedConfig["max_gpu_budget"]).To(Equal(float64(40)))
+			expectedConfig["min_endpoint"] = float64(2)
+			expectedConfig["max_gpu_budget"] = float64(32)
 
 			patch := `[{"op":"replace","path":"/spec/plan-id","value":4},` +
-				`{"op":"replace","path":"/spec/ranks/0/min-chains","value":2}]`
+				`{"op":"replace","path":"/spec/ranks/0/min-chains","value":2},` +
+				`{"op":"replace","path":"/spec/ranks/0/max-chains","value":4}]`
 			_, err = utils.Run(exec.Command("kubectl", "patch", "clusterplan", planName, "--type=json", "-p", patch))
 			Expect(err).NotTo(HaveOccurred())
 			Eventually(func(g Gomega) {
@@ -325,8 +335,12 @@ var _ = Describe("Manager", Ordered, func() {
 				var after dynamov1beta1.DynamoGraphDeployment
 				g.Expect(json.Unmarshal([]byte(output), &after)).To(Succeed())
 				g.Expect(after.UID).To(Equal(before.UID))
+				var config map[string]any
+				args := after.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Args
+				g.Expect(json.Unmarshal([]byte(args[1]), &config)).To(Succeed())
+				g.Expect(config).To(Equal(expectedConfig))
 				expected := before.DeepCopy()
-				expected.GetComponentByName("worker").Replicas = new(int32(2))
+				expected.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Args = args
 				g.Expect(equality.Semantic.DeepEqual(after.Spec, expected.Spec)).To(BeTrue())
 			}).Should(Succeed())
 

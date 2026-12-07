@@ -31,11 +31,12 @@ const (
 	RankAnnotation  = "planner.tandemn.com/rank-id"
 )
 
-// Adapter renders a rank and changes only replicas after the resource exists.
+// Adapter renders a rank and updates its replica count after the resource exists.
+// min-chains = max-chains imply a fixed chain count, mainly used for batch execution.
 type Adapter interface {
 	DefaultProfileName() string
 	Build(*plannerv1alpha1.ClusterPlan, plannerv1alpha1.RankSpec, *plannerv1alpha1.InferenceProfileSpec) (client.Object, error)
-	SetReplicas(client.Object, int32) (bool, error)
+	SetReplicas(object client.Object, minChains, maxChains int32) (changed bool, err error)
 	Ready(client.Object) bool
 }
 
@@ -55,7 +56,7 @@ func ResourceName(plan *plannerv1alpha1.ClusterPlan, rank plannerv1alpha1.RankSp
 	return fmt.Sprintf("rank-%x", hash[:16])
 }
 
-// ExecutionHash excludes replica bounds and the currently unused pool ID.
+// ExecutionHash excludes only min/max chains replica bounds, which can be changed from plan to plan
 func ExecutionHash(rank plannerv1alpha1.RankSpec) string {
 	rank.MinChains = 0
 	rank.MaxChains = 0

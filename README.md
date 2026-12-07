@@ -14,7 +14,9 @@ online, aggregated vLLM serving.
 
 The Dynamo Go module is pinned to the v1.7.0 release commit. Its runtime image
 bundles vLLM **0.33.0**, which is the exact `engine-version` used by the default
-profile. The operator manages DGDs; Dynamo manages their Pods and Services.
+profile. The planner uses the dedicated `dynamo-planner:1.7.0` image; backend
+runtime images do not include all planner dependencies. The operator manages
+DGDs; Dynamo manages their Pods, Services, planner RBAC and scaling adapters.
 
 ## Install and run
 
@@ -86,6 +88,10 @@ compiled-in fallback image.
 Profiles can configure each component's image, Pod labels/annotations, env
 (including `valueFrom`), CPU/memory/ephemeral-storage resources, node selectors,
 tolerations, service account, runtime class and image-pull secrets.
+All three `dynamo.frontend`, `dynamo.planner` and `dynamo.worker` blocks are required.
+Leave the planner's `service-account-name` unset: Dynamo supplies its service
+account and RBAC. The adapter sets its Deployment update strategy to `Recreate`
+so planners with different bounds do not overlap during a Deployment rollout.
 `resource-metadata` applies to the DGD; component `pod-metadata` applies to Pods.
 For custom image tags, set `dynamo.runtime-version` to the actual Dynamo version.
 The profile's engine version must describe the engine actually in the image.
@@ -98,16 +104,24 @@ does not require an access-token Secret; gated models can use an env secret refe
 ## Reconciliation semantics
 
 - Update the **same ClusterPlan object** for each plan revision.
-- One DGD per `(job-id, rank-id)`, with one frontend and `min-chains` worker replicas.
+- One DGD per `(job-id, rank-id)`, with one frontend, one planner, and initially
+  `min-chains` worker replicas.
 - `same-node: true`: one worker Pod per chain, with `TP × PP` GPUs.
 - `same-node: false`: `PP` worker Pods per chain, each with `TP` GPUs.
   `pp: 1` is rejected in this mode. Dynamo supplies leader/worker coordination.
 - `node-type-id` becomes the worker's `node.kubernetes.io/instance-type` selector.
-  `pool-id` is currently ignored.
-- `max-chains` remains an upper bound; this implementation always chooses
-  `min-chains`, including zero, and does not create a Dynamo Planner or scaling adapter.
-- Stable job/rank IDs retain their DGD and Pod templates. Only the worker replica
-  count changes. Changing execution settings requires a **new rank ID**.
+  `pool-id` is part of the execution identity; pool-based placement is not implemented yet.
+- Tandemn owns the chain bounds; Dynamo Planner owns the current worker replica
+  count through its scaling adapter. Online Dynamo ranks require
+  `1 <= min-chains <= max-chains`; equal bounds request a fixed chain count.
+- The planner runs in aggregated `throughput` optimization mode, with
+  `min_endpoint = min-chains` and `max_gpu_budget = max-chains × TP × PP`.
+  Dynamo supplies the worker forward-pass metrics used for throughput scaling.
+- Stable job/rank IDs retain their DGD and worker execution configuration.
+  Bounds updates modify the planner's inline `--config` JSON and restart the
+  planner. Autoscaling briefly pauses, then converges into the new range.
+  Reconciliation preserves autoscaler-selected worker replicas.
+  Changing execution settings requires a **new rank ID**.
 - The resolved profile is checkpointed in ClusterPlan status before creation.
   Profile edits and default-profile upgrades affect new ranks. A deleted DGD is
   recreated using the retained configuration.
@@ -124,6 +138,9 @@ does not require an access-token Secret; gated models can use an env secret refe
 
 Batch execution, other frameworks, disaggregated serving, and resource-map
 reporting are not implemented yet.
+The adapter's bounds contract supports fixed-count batch execution through equal
+bounds. Existing pre-planner DGDs and saved profiles are not migrated; roll out
+the updated CRDs and profiles with fresh ClusterPlans.
 
 ## Checks
 
@@ -135,9 +152,14 @@ make build
 
 Controller tests run a real API server and the controller with watches and its
 generated RBAC permissions, using the DGD CRD from the pinned Dynamo Go module.
-They test schemas, ownership, profile resolution, replica-only updates, recovery and pruning. They do not
-start Dynamo, its admission webhooks, or GPU workloads.
+They test schemas, ownership, profile resolution, bounds updates, preservation of
+autoscaler-selected replicas, recovery and pruning. They do not start Dynamo,
+its admission webhooks, or GPU workloads.
 
 `make test-e2e` uses an isolated Kind cluster and installs the upstream DGD CRD
 to test the deployed controller and Kubernetes garbage collection. A GPU-cluster
 smoke test is still required to verify actual single-/multi-node serving.
+For autoscaling, apply load and verify the worker count stays within the configured
+bounds. Change each bound independently and check that the DGD identity and
+surviving worker Pod UIDs are retained while the planner restarts and scaling
+converges. Repeat for the cluster's Deployment/LeaderWorkerSet or Grove provider.

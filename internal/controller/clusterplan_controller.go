@@ -53,7 +53,7 @@ type ClusterPlanReconciler struct {
 // +kubebuilder:rbac:groups=planner.tandemn.com,resources=inferenceprofiles,verbs=get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=dynamographdeployments,verbs=get;list;watch;create;patch;delete
 
-// Reconcile creates new ranks, scales retained ranks, and removes obsolete owned resources.
+// Reconcile creates new ranks, updates retained ranks' chain bounds, and removes obsolete owned resources.
 func (r *ClusterPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	plan := &plannerv1alpha1.ClusterPlan{}
 	if err := r.Get(ctx, req.NamespacedName, plan); err != nil {
@@ -198,6 +198,10 @@ func (r *ClusterPlanReconciler) applyRanks(
 	return ready, nil
 }
 
+// Cases for the return behaviour:
+// false, err - Several error conditions:
+// - some error when doing Get, found but not controlled, already terminating,
+// false, nil - Creation succeeded.
 func (r *ClusterPlanReconciler) applyRank(
 	ctx context.Context, plan *plannerv1alpha1.ClusterPlan, rank preparedRank,
 ) (bool, error) {
@@ -217,7 +221,7 @@ func (r *ClusterPlanReconciler) applyRank(
 		return false, fmt.Errorf("resource %s is still terminating", key)
 	}
 	before := existing.DeepCopyObject().(client.Object)
-	changed, err := rank.adapter.SetReplicas(existing, rank.spec.MinChains)
+	changed, err := rank.adapter.SetReplicas(existing, rank.spec.MinChains, rank.spec.MaxChains)
 	if err != nil {
 		return false, err
 	}
@@ -259,7 +263,7 @@ func (r *ClusterPlanReconciler) pruneRanks(
 	return pending, nil
 }
 
-// Replaces the Ranks field of ClusterPlanStatus
+// Replaces the Ranks field of ClusterPlanStatus then calls updateStatus()
 func (r *ClusterPlanReconciler) saveRanks(
 	ctx context.Context, plan *plannerv1alpha1.ClusterPlan, ranks []plannerv1alpha1.RankStatus,
 ) error {

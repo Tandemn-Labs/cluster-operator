@@ -17,8 +17,10 @@ limitations under the License.
 package inference
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -34,10 +36,13 @@ import (
 )
 
 const (
-	DefaultDynamoProfile = "default-dynamo-vllm"
-	InstanceTypeLabel    = "node.kubernetes.io/instance-type"
-	GPUResource          = corev1.ResourceName("nvidia.com/gpu")
-	workerComponent      = "worker"
+	DefaultDynamoProfile         = "default-dynamo-vllm"
+	InstanceTypeLabel            = "node.kubernetes.io/instance-type"
+	GPUResource                  = corev1.ResourceName("nvidia.com/gpu")
+	workerComponent              = "worker"
+	plannerComponent             = "planner"
+	pythonExecutable             = "python3"
+	deploymentStrategyAnnotation = "nvidia.com/deployment-strategy"
 )
 
 var argumentName = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
@@ -63,9 +68,9 @@ func (Dynamo) Build(
 	}
 
 	frontend := componentPod(plan, rank, profile.Dynamo.Frontend)
-	frontend.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.frontend"}
+	frontend.Spec.Containers[0].Command = []string{pythonExecutable, "-m", "dynamo.frontend"}
 	worker := componentPod(plan, rank, profile.Dynamo.Worker)
-	worker.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+	worker.Spec.Containers[0].Command = []string{pythonExecutable, "-m", "dynamo.vllm"}
 	worker.Spec.Containers[0].Args = args
 	if worker.Spec.NodeSelector == nil {
 		worker.Spec.NodeSelector = map[string]string{}
@@ -89,13 +94,19 @@ func (Dynamo) Build(
 	resources.Requests[GPUResource] = *resource.NewQuantity(gpus, resource.DecimalSI)
 	resources.Limits[GPUResource] = *resource.NewQuantity(gpus, resource.DecimalSI)
 
+	planner := componentPod(plan, rank, profile.Dynamo.Planner)
+	// A Deployment rollout must stop the old planner before starting one with new bounds.
+	planner.Annotations[deploymentStrategyAnnotation] = "Recreate"
+	planner.Spec.Containers[0].Command = []string{pythonExecutable, "-m", "dynamo.planner"}
+	planner.Spec.Containers[0].Args = []string{
+		"--config", `{"environment":"kubernetes","backend":"vllm","mode":"agg","optimization_target":"throughput"}`,
+	}
+
 	metadata := identityMetadata(plan, rank, profile.ResourceMetadata)
 	metadata.Name = ResourceName(plan, rank)
-	return &dynamov1beta1.DynamoGraphDeployment{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "nvidia.com/v1beta1",
-			Kind:       "DynamoGraphDeployment",
-		},
+	dgd := &dynamov1beta1.DynamoGraphDeployment{
+		APIVersion: "nvidia.com/v1beta1",
+		Kind:       "DynamoGraphDeployment",
 		ObjectMeta: metadata,
 		Spec: dynamov1beta1.DynamoGraphDeploymentSpec{
 			BackendFramework: "vllm",
@@ -108,32 +119,93 @@ func (Dynamo) Build(
 					PodTemplate:            frontend,
 				},
 				{
+					ComponentName:          plannerComponent,
+					ComponentType:          dynamov1beta1.ComponentTypePlanner,
+					RuntimeVersionOverride: profile.Dynamo.RuntimeVersion,
+					Replicas:               new(int32(1)),
+					PodTemplate:            planner,
+				},
+				{
 					ComponentName:          workerComponent,
 					ComponentType:          dynamov1beta1.ComponentTypeWorker,
 					RuntimeVersionOverride: profile.Dynamo.RuntimeVersion,
 					Replicas:               new(rank.MinChains),
+					ScalingAdapter:         &dynamov1beta1.ScalingAdapter{},
 					Multinode:              multinode,
 					PodTemplate:            worker,
 				},
 			},
 		},
-	}, nil
+	}
+	if _, err := (Dynamo{}).SetReplicas(dgd, rank.MinChains, rank.MaxChains); err != nil {
+		return nil, err
+	}
+	return dgd, nil
 }
 
-func (Dynamo) SetReplicas(object client.Object, replicas int32) (bool, error) {
+func (Dynamo) SetReplicas(object client.Object, minChains, maxChains int32) (bool, error) {
+	if minChains < 1 || maxChains < minChains {
+		return false, fmt.Errorf("Dynamo chain bounds must satisfy 1 <= min-chains <= max-chains")
+	}
 	dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
-	worker := dgd.GetComponentByName(workerComponent)
-	if worker == nil {
-		return false, fmt.Errorf("DGD %s/%s has no worker component", dgd.Namespace, dgd.Name)
+	worker, err := componentMainContainer(dgd, workerComponent)
+	if err != nil {
+		return false, err
 	}
-	if worker.ScalingAdapter != nil {
-		return false, fmt.Errorf("DGD %s/%s has an external scaling adapter", dgd.Namespace, dgd.Name)
+	quantity := worker.Resources.Limits[GPUResource]
+	gpus, exact := quantity.AsInt64()
+	nodes := int64(1)
+	if multinode := dgd.GetComponentByName(workerComponent).Multinode; multinode != nil {
+		nodes = int64(multinode.NodeCount)
 	}
-	if worker.Replicas != nil && *worker.Replicas == replicas {
+	if !exact || gpus < 1 || nodes < 1 {
+		return false, fmt.Errorf("DGD %s/%s has an invalid worker GPU allocation", dgd.Namespace, dgd.Name)
+	}
+	if gpus > math.MaxInt64/nodes/int64(maxChains) {
+		return false, fmt.Errorf("DGD %s/%s maximum GPU budget overflows int64", dgd.Namespace, dgd.Name)
+	}
+	// Dynamo caps GPUs, so each chain's entire multinode allocation counts toward the ceiling.
+	maxGPUs := gpus * nodes * int64(maxChains)
+
+	planner, err := componentMainContainer(dgd, plannerComponent)
+	if err != nil {
+		return false, err
+	}
+	if len(planner.Args) != 2 || planner.Args[0] != "--config" {
+		return false, fmt.Errorf("DGD %s/%s planner must have an inline --config JSON argument", dgd.Namespace, dgd.Name)
+	}
+	var config map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(planner.Args[1]), &config); err != nil {
+		return false, fmt.Errorf("DGD %s/%s has invalid planner config: %w", dgd.Namespace, dgd.Name, err)
+	}
+	if config == nil {
+		return false, fmt.Errorf("DGD %s/%s planner config must be a JSON object", dgd.Namespace, dgd.Name)
+	}
+	minEndpoint := strconv.FormatInt(int64(minChains), 10)
+	maxGPUBudget := strconv.FormatInt(maxGPUs, 10)
+	if string(config["min_endpoint"]) == minEndpoint && string(config["max_gpu_budget"]) == maxGPUBudget {
 		return false, nil
 	}
-	worker.Replicas = new(replicas)
+	config["min_endpoint"] = json.RawMessage(minEndpoint)
+	config["max_gpu_budget"] = json.RawMessage(maxGPUBudget)
+	data, _ := json.Marshal(config)
+	planner.Args[1] = string(data)
 	return true, nil
+}
+
+// Goes through the pod template spec for the named component, and returns the container that is "main"
+// The "main" name is defined in Dynamo's API
+func componentMainContainer(dgd *dynamov1beta1.DynamoGraphDeployment, name string) (*corev1.Container, error) {
+	component := dgd.GetComponentByName(name)
+	if component != nil && component.PodTemplate != nil {
+		for i := range component.PodTemplate.Spec.Containers {
+			container := &component.PodTemplate.Spec.Containers[i]
+			if container.Name == dynamov1beta1.MainContainerName {
+				return container, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("DGD %s/%s has no %s main container", dgd.Namespace, dgd.Name, name)
 }
 
 func (Dynamo) Ready(object client.Object) bool {
@@ -149,6 +221,7 @@ func (Dynamo) Ready(object client.Object) bool {
 	return false
 }
 
+// Takes the DynamoComponentProfile of InferenceProfile and generates a PodTemplateSpec for that component
 func componentPod(
 	plan *plannerv1alpha1.ClusterPlan,
 	rank plannerv1alpha1.RankSpec,
@@ -239,9 +312,6 @@ func validateDynamo(rank plannerv1alpha1.RankSpec, profile *plannerv1alpha1.Infe
 		(!rank.Parallelism.SameNode && rank.Parallelism.PP == 1) {
 		return fmt.Errorf("invalid parallelism: tp and pp must be positive; same-node=false requires pp > 1")
 	}
-	if rank.MinChains < 0 || rank.MaxChains < rank.MinChains {
-		return fmt.Errorf("invalid chain bounds")
-	}
 	if rank.Model == "" || rank.NodeTypeID == "" || len(validation.IsValidLabelValue(rank.NodeTypeID)) > 0 {
 		return fmt.Errorf("model must be nonempty and node-type-id must be a valid, nonempty label value")
 	}
@@ -251,13 +321,21 @@ func validateDynamo(rank plannerv1alpha1.RankSpec, profile *plannerv1alpha1.Infe
 	if err := validateMetadata(profile.ResourceMetadata); err != nil {
 		return err
 	}
-	for _, settings := range []plannerv1alpha1.DynamoComponentProfile{profile.Dynamo.Frontend, profile.Dynamo.Worker} {
+	for _, settings := range []plannerv1alpha1.DynamoComponentProfile{
+		profile.Dynamo.Frontend, profile.Dynamo.Planner, profile.Dynamo.Worker,
+	} {
 		if err := validateComponent(settings); err != nil {
 			return err
 		}
 	}
 	if instance, ok := profile.Dynamo.Worker.NodeSelector[InstanceTypeLabel]; ok && instance != rank.NodeTypeID {
 		return fmt.Errorf("profile instance-type selector %q conflicts with node-type-id %q", instance, rank.NodeTypeID)
+	}
+	if profile.Dynamo.Planner.ServiceAccountName != "" {
+		return fmt.Errorf("planner service-account-name must be empty; Dynamo manages its service account and RBAC")
+	}
+	if strategy := profile.Dynamo.Planner.PodMetadata.Annotations[deploymentStrategyAnnotation]; strategy != "" && strategy != "Recreate" {
+		return fmt.Errorf("planner deployment strategy must be Recreate")
 	}
 	return nil
 }
@@ -293,6 +371,7 @@ func validateComponent(settings plannerv1alpha1.DynamoComponentProfile) error {
 	for _, env := range settings.Env {
 		switch env.Name {
 		case "DYN_NAMESPACE", "DYN_COMPONENT", "DYNAMO_NAMESPACE", "DYNAMO_RANK", "DYNAMO_LEADER_ADDRESS",
+			"DYN_PARENT_DGD_K8S_NAME", "DYN_PARENT_DGD_K8S_NAMESPACE", "POD_NAME", "POD_NAMESPACE", "POD_UID",
 			"CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES":
 			return fmt.Errorf("environment variable %q is controlled by Dynamo or the device plugin", env.Name)
 		}

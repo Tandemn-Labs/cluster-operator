@@ -17,6 +17,8 @@ limitations under the License.
 package inference
 
 import (
+	"encoding/json"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,25 +31,35 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-const testPlanUID = "plan-uid"
+const (
+	testPlanUID = "plan-uid"
+	testEngine  = "vllm"
+)
 
 func testRank() plannerv1alpha1.RankSpec {
 	return plannerv1alpha1.RankSpec{
-		Type: "online", JobID: "job", RankID: "rank", PoolID: "ignored",
+		Type: "online", JobID: "job", RankID: "rank", PoolID: "pool",
 		NodeTypeID: "gpu-instance", Model: "Qwen/Qwen3-0.6B", MinChains: 3, MaxChains: 5,
 		Parallelism: plannerv1alpha1.ParallelismSpec{TP: 4, PP: 2, SameNode: true},
 		Executors: plannerv1alpha1.ExecutorSpec{
-			Framework: "nvidia-dynamo", Engine: "vllm", EngineVersion: "0.33.0",
+			Framework: "nvidia-dynamo", Engine: testEngine, EngineVersion: "0.33.0",
 		},
 	}
 }
 
 func testProfile() *plannerv1alpha1.InferenceProfileSpec {
 	return &plannerv1alpha1.InferenceProfileSpec{
-		Framework: "nvidia-dynamo", Engine: "vllm", EngineVersion: "0.33.0",
+		Framework: "nvidia-dynamo", Engine: testEngine, EngineVersion: "0.33.0",
 		Dynamo: &plannerv1alpha1.DynamoProfileSpec{
 			RuntimeVersion: "1.7.0",
 			Frontend:       plannerv1alpha1.DynamoComponentProfile{Image: "frontend:1.7.0"},
+			Planner: plannerv1alpha1.DynamoComponentProfile{
+				Image: "planner:1.7.0",
+				Env:   []corev1.EnvVar{{Name: "PROMETHEUS_ENDPOINT", Value: "http://metrics:9090"}},
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+				},
+			},
 			Worker: plannerv1alpha1.DynamoComponentProfile{
 				Image:        "worker:1.7.0",
 				NodeSelector: map[string]string{"zone": "test-zone"},
@@ -67,19 +79,21 @@ func testProfile() *plannerv1alpha1.InferenceProfileSpec {
 
 func TestDynamoTopology(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		sameNode bool
-		chains   int32
-		gpus     int64
+		name      string
+		sameNode  bool
+		minChains int32
+		maxChains int32
+		gpus      int64
+		budget    float64
 	}{
-		{name: "single node TP and PP", sameNode: true, chains: 3, gpus: 8},
-		{name: "multi node PP pods", sameNode: false, chains: 3, gpus: 4},
-		{name: "scale to zero", sameNode: false, chains: 0, gpus: 4},
+		{name: "single node TP and PP", sameNode: true, minChains: 3, maxChains: 5, gpus: 8, budget: 40},
+		{name: "multi node PP pods", sameNode: false, minChains: 2, maxChains: 4, gpus: 4, budget: 32},
+		{name: "fixed chain count", sameNode: true, minChains: 1, maxChains: 1, gpus: 8, budget: 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rank := testRank()
 			rank.Parallelism.SameNode = tc.sameNode
-			rank.MinChains = tc.chains
+			rank.MinChains, rank.MaxChains = tc.minChains, tc.maxChains
 			profile := testProfile()
 			before := profile.DeepCopy()
 			plan := &plannerv1alpha1.ClusterPlan{UID: testPlanUID}
@@ -88,9 +102,12 @@ func TestDynamoTopology(t *testing.T) {
 				t.Fatal(err)
 			}
 			dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
+			if len(dgd.Spec.Components) != 3 {
+				t.Fatal("expected frontend, planner and worker components")
+			}
 			worker := dgd.GetComponentByName(workerComponent)
-			if *worker.Replicas != tc.chains || worker.ScalingAdapter != nil {
-				t.Fatal("worker replicas must be min-chains without an external scaling adapter")
+			if *worker.Replicas != tc.minChains || worker.ScalingAdapter == nil {
+				t.Fatal("worker replicas must start at min-chains with Dynamo's scaling adapter enabled")
 			}
 			if tc.sameNode && worker.Multinode != nil {
 				t.Fatal("single-node chains must omit multinode")
@@ -118,11 +135,198 @@ func TestDynamoTopology(t *testing.T) {
 			if *frontend.Replicas != 1 || frontendGPUs.Value() != 0 {
 				t.Fatal("frontend must remain one CPU-only replica")
 			}
+			wantConfig := map[string]any{
+				"environment": "kubernetes", "backend": testEngine, "mode": "agg", "optimization_target": "throughput",
+				"min_endpoint": float64(tc.minChains), "max_gpu_budget": tc.budget,
+			}
+			if got := plannerConfig(t, dgd); !reflect.DeepEqual(got, wantConfig) {
+				t.Fatalf("planner config: got %#v, want %#v", got, wantConfig)
+			}
 			if !equality.Semantic.DeepEqual(profile, before) {
 				t.Fatal("rendering mutated the profile snapshot")
 			}
 		})
 	}
+}
+
+func TestDynamoPlanner(t *testing.T) {
+	profile := testProfile()
+	object, err := (Dynamo{}).Build(&plannerv1alpha1.ClusterPlan{UID: testPlanUID}, testRank(), profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planner := object.(*dynamov1beta1.DynamoGraphDeployment).GetComponentByName(plannerComponent)
+	container := planner.PodTemplate.Spec.Containers[0]
+	gpus := container.Resources.Limits[GPUResource]
+	if planner.ComponentType != dynamov1beta1.ComponentTypePlanner || *planner.Replicas != 1 || gpus.Value() != 0 {
+		t.Fatal("planner must be one CPU-only planner component")
+	}
+	if planner.RuntimeVersionOverride != profile.Dynamo.RuntimeVersion ||
+		container.Image != profile.Dynamo.Planner.Image ||
+		!equality.Semantic.DeepEqual(container.Resources, profile.Dynamo.Planner.Resources) ||
+		!reflect.DeepEqual(container.Env, profile.Dynamo.Planner.Env) {
+		t.Fatal("planner must use its own profile settings")
+	}
+	if !reflect.DeepEqual(container.Command, []string{"python3", "-m", "dynamo.planner"}) ||
+		len(container.Args) != 2 || container.Args[0] != "--config" {
+		t.Fatal("planner must receive inline configuration without shell interpolation")
+	}
+	if planner.PodTemplate.Annotations[deploymentStrategyAnnotation] != "Recreate" ||
+		planner.PodTemplate.Spec.ServiceAccountName != "" ||
+		planner.PodTemplate.Labels[PlanUIDLabel] != testPlanUID {
+		t.Fatal("planner must use Recreate updates, Dynamo's service account and the rank's identity")
+	}
+}
+
+func TestDynamoChainBounds(t *testing.T) {
+	for _, layout := range []struct {
+		name     string
+		sameNode bool
+	}{
+		{"single node", true},
+		{"multi node", false},
+	} {
+		t.Run(layout.name, func(t *testing.T) {
+			rank := testRank()
+			rank.Parallelism.SameNode = layout.sameNode
+			object, err := (Dynamo{}).Build(&plannerv1alpha1.ClusterPlan{}, rank, testProfile())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
+			dgd.GetComponentByName(workerComponent).Replicas = new(int32(4))
+			for _, name := range []string{workerComponent, plannerComponent} {
+				pod := dgd.GetComponentByName(name).PodTemplate
+				pod.Spec.Containers = append([]corev1.Container{{Name: "sidecar", Image: "sidecar:1.0"}}, pod.Spec.Containers...)
+			}
+			planner := &dgd.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[1]
+			wantConfig := plannerConfig(t, dgd)
+			wantConfig["load_adjustment_interval_seconds"] = float64(7)
+			data, err := json.MarshalIndent(wantConfig, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			planner.Args[1] = string(data)
+
+			for _, tc := range []struct {
+				name      string
+				minChains int32
+				maxChains int32
+				budget    float64
+				changed   bool
+			}{
+				{"unchanged", 3, 5, 40, false},
+				{"minimum only", 4, 5, 40, true},
+				{"maximum only", 4, 7, 56, true},
+				{"fixed count below current replicas", 2, 2, 16, true},
+				{"lower minimum", 1, 2, 16, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					before := dgd.DeepCopy()
+					changed, err := (Dynamo{}).SetReplicas(dgd, tc.minChains, tc.maxChains)
+					if err != nil || changed != tc.changed {
+						t.Fatalf("SetChainBounds: changed=%t, err=%v", changed, err)
+					}
+					wantConfig["min_endpoint"] = float64(tc.minChains)
+					wantConfig["max_gpu_budget"] = tc.budget
+					if got := plannerConfig(t, dgd); !reflect.DeepEqual(got, wantConfig) {
+						t.Fatalf("planner config: got %#v, want %#v", got, wantConfig)
+					}
+					if tc.changed {
+						before.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[1].Args[1] = planner.Args[1]
+					}
+					if !equality.Semantic.DeepEqual(dgd, before) {
+						t.Fatal("bounds updates must preserve worker replicas and all other configuration")
+					}
+					before = dgd.DeepCopy()
+					if changed, err := (Dynamo{}).SetReplicas(dgd, tc.minChains, tc.maxChains); err != nil || changed {
+						t.Fatalf("repeated bounds must be a no-op: changed=%t, err=%v", changed, err)
+					}
+					if !equality.Semantic.DeepEqual(dgd, before) {
+						t.Fatal("repeated bounds mutated the DGD")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDynamoRejectsInvalidBoundsUpdates(t *testing.T) {
+	object, err := (Dynamo{}).Build(&plannerv1alpha1.ClusterPlan{}, testRank(), testProfile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := object.(*dynamov1beta1.DynamoGraphDeployment)
+	for _, bounds := range [][2]int32{{0, 5}, {-1, 5}, {3, 2}, {0, 0}} {
+		before := valid.DeepCopy()
+		if changed, err := (Dynamo{}).SetReplicas(valid, bounds[0], bounds[1]); err == nil || changed {
+			t.Fatalf("accepted invalid bounds %v: changed=%t, err=%v", bounds, changed, err)
+		}
+		if !equality.Semantic.DeepEqual(valid, before) {
+			t.Fatal("invalid bounds mutated the DGD")
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*dynamov1beta1.DynamoGraphDeployment)
+	}{
+		{"missing worker", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(workerComponent).ComponentName = "another-worker"
+		}},
+		{"missing planner", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).ComponentName = "another-planner"
+		}},
+		{"missing planner template", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate = nil
+		}},
+		{"missing main container", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Name = "different-container"
+		}},
+		{"missing config", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args = []string{"--config"}
+		}},
+		{"invalid config", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args[1] = "{"
+		}},
+		{"null config", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args[1] = "null"
+		}},
+		{"array config", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args[1] = "[]"
+		}},
+		{"fractional GPUs", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(workerComponent).PodTemplate.Spec.Containers[0].Resources.Limits[GPUResource] = resource.MustParse("1.5")
+		}},
+		{"GPU budget overflow", func(d *dynamov1beta1.DynamoGraphDeployment) {
+			d.GetComponentByName(workerComponent).PodTemplate.Spec.Containers[0].Resources.Limits[GPUResource] =
+				*resource.NewQuantity(math.MaxInt64, resource.DecimalSI)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dgd := valid.DeepCopy()
+			tc.change(dgd)
+			before := dgd.DeepCopy()
+			if changed, err := (Dynamo{}).SetReplicas(dgd, 2, 4); err == nil || changed {
+				t.Fatalf("accepted invalid DGD: changed=%t, err=%v", changed, err)
+			}
+			if !equality.Semantic.DeepEqual(dgd, before) {
+				t.Fatal("failed bounds update mutated the DGD")
+			}
+		})
+	}
+}
+
+func plannerConfig(t *testing.T, dgd *dynamov1beta1.DynamoGraphDeployment) map[string]any {
+	t.Helper()
+	container, err := componentMainContainer(dgd, plannerComponent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]any
+	if err := json.Unmarshal([]byte(container.Args[1]), &config); err != nil {
+		t.Fatal(err)
+	}
+	return config
 }
 
 func TestDynamoArgumentBoundaries(t *testing.T) {
@@ -170,6 +374,24 @@ func TestDynamoRejectsConflictingConfiguration(t *testing.T) {
 		{"multinode PP one", func(r *plannerv1alpha1.RankSpec, _ *plannerv1alpha1.InferenceProfileSpec) {
 			r.Parallelism.SameNode, r.Parallelism.PP = false, 1
 		}},
+		{"zero chain minimum", func(r *plannerv1alpha1.RankSpec, _ *plannerv1alpha1.InferenceProfileSpec) {
+			r.MinChains = 0
+		}},
+		{"reversed chain bounds", func(r *plannerv1alpha1.RankSpec, _ *plannerv1alpha1.InferenceProfileSpec) {
+			r.MinChains = r.MaxChains + 1
+		}},
+		{"GPU budget overflow", func(r *plannerv1alpha1.RankSpec, _ *plannerv1alpha1.InferenceProfileSpec) {
+			r.Parallelism.TP, r.Parallelism.PP, r.MaxChains = math.MaxInt32, math.MaxInt32, math.MaxInt32
+		}},
+		{"missing planner image", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
+			p.Dynamo.Planner.Image = ""
+		}},
+		{"planner service account override", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
+			p.Dynamo.Planner.ServiceAccountName = "custom"
+		}},
+		{"planner rollout override", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
+			p.Dynamo.Planner.PodMetadata.Annotations = map[string]string{deploymentStrategyAnnotation: "RollingUpdate"}
+		}},
 		{"GPU override", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
 			p.Dynamo.Worker.Resources.Requests[GPUResource] = resource.MustParse("1")
 		}},
@@ -184,6 +406,12 @@ func TestDynamoRejectsConflictingConfiguration(t *testing.T) {
 		}},
 		{"reserved env", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
 			p.Dynamo.Worker.Env = []corev1.EnvVar{{Name: "CUDA_VISIBLE_DEVICES", Value: "0"}}
+		}},
+		{"planner parent DGD override", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
+			p.Dynamo.Planner.Env = []corev1.EnvVar{{Name: "DYN_PARENT_DGD_K8S_NAME", Value: "another-dgd"}}
+		}},
+		{"planner namespace override", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
+			p.Dynamo.Planner.Env = []corev1.EnvVar{{Name: "DYN_PARENT_DGD_K8S_NAMESPACE", Value: "another-namespace"}}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -205,10 +433,16 @@ func TestRankIdentity(t *testing.T) {
 		t.Fatalf("invalid generated name %q", name)
 	}
 	plan.Spec.PlanID++
-	rank.MinChains, rank.MaxChains, rank.PoolID = 0, 10, "another-pool"
+	rank.MinChains, rank.MaxChains = 0, 10
 	if ResourceName(plan, rank) != name || ExecutionHash(rank) != hash {
-		t.Fatal("plan revisions, replica bounds and ignored pools must not change execution identity")
+		t.Fatal("plan revisions and chain bounds must not change execution identity")
 	}
+	poolID := rank.PoolID
+	rank.PoolID = "another-pool"
+	if ExecutionHash(rank) == hash {
+		t.Fatal("pool changes must invalidate an existing execution identity")
+	}
+	rank.PoolID = poolID
 	rank.Model = "another-model"
 	if ExecutionHash(rank) == hash {
 		t.Fatal("model changes must invalidate an existing execution identity")

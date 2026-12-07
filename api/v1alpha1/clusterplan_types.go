@@ -67,6 +67,7 @@ type RankSpec struct {
 	Model string `json:"model"`
 
 	// A chain is one complete replica with the configured parallelism.
+	// Online jobs use these bounds for autoscaling; batch jobs set both to the fixed chain count.
 	// +kubebuilder:validation:Minimum=0
 	// +required
 	MinChains int32 `json:"min-chains"`

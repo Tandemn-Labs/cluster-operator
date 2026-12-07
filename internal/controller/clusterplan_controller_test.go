@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 
@@ -76,6 +77,12 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		Expect(multi.GetComponentByName("worker").Multinode.NodeCount).To(Equal(int32(2)))
 		Expect(*multi.GetComponentByName("worker").Replicas).To(Equal(int32(1)))
 		for _, dgd := range []*dynamov1beta1.DynamoGraphDeployment{single, multi} {
+			Expect(dgd.Spec.Components).To(HaveLen(3))
+			Expect(dgd.GetComponentByName("planner").ComponentType).To(Equal(dynamov1beta1.ComponentTypePlanner))
+			Expect(*dgd.GetComponentByName("planner").Replicas).To(Equal(int32(1)))
+			Expect(dgd.GetComponentByName("worker").ScalingAdapter).NotTo(BeNil())
+			Expect(plannerConfig(dgd)["min_endpoint"]).To(Equal(float64(1)))
+			Expect(plannerConfig(dgd)["max_gpu_budget"]).To(Equal(float64(20)))
 			Expect(dgd.GetComponentByName("worker").PodTemplate.Spec.NodeSelector[inference.InstanceTypeLabel]).
 				To(Equal("gpu-instance"))
 			dgd.Status.State = dynamov1beta1.DGDStateSuccessful
@@ -94,31 +101,65 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		waitPlanCondition(plan, "Ready", metav1.ConditionTrue)
 	})
 
-	It("does not write retained DGDs on a plan revision and scales only replicas, including zero", func() {
+	It("updates only planner bounds and preserves autoscaler-owned replicas across plan revisions", func() {
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 		before := getDeployment(plan, plan.Spec.Ranks[0])
+		autoscaled := before.DeepCopy()
+		autoscaled.GetComponentByName("worker").Replicas = new(int32(4))
+		Expect(k8sClient.Patch(ctx, autoscaled, client.MergeFrom(before))).To(Succeed())
+		before = autoscaled
 		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
 			p.Spec.PlanID++
-			p.Spec.Ranks[0].MaxChains++
-			p.Spec.Ranks[0].PoolID = "ignored-pool-change"
 		})
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 		unchanged := getDeployment(plan, plan.Spec.Ranks[0])
 		Expect(unchanged.ResourceVersion).To(Equal(before.ResourceVersion))
 
-		for _, replicas := range []int32{3, 0} {
+		for _, bounds := range []struct {
+			minChains int32
+			maxChains int32
+			gpuBudget float64
+		}{
+			{3, 5, 20},
+			{3, 6, 24},
+			{2, 2, 8},
+		} {
 			updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
 				p.Spec.PlanID++
-				p.Spec.Ranks[0].MinChains = replicas
+				p.Spec.Ranks[0].MinChains = bounds.minChains
+				p.Spec.Ranks[0].MaxChains = bounds.maxChains
 			})
 			waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
-			scaled := getDeployment(plan, plan.Spec.Ranks[0])
+			updated := getDeployment(plan, plan.Spec.Ranks[0])
+			config := plannerConfig(before)
+			config["min_endpoint"] = float64(bounds.minChains)
+			config["max_gpu_budget"] = bounds.gpuBudget
+			Expect(plannerConfig(updated)).To(Equal(config))
 			expected := before.DeepCopy()
-			expected.GetComponentByName("worker").Replicas = new(replicas)
-			Expect(scaled.UID).To(Equal(before.UID))
-			Expect(equality.Semantic.DeepEqual(scaled.Spec, expected.Spec)).To(BeTrue())
+			expected.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Args =
+				updated.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Args
+			Expect(updated.UID).To(Equal(before.UID))
+			Expect(equality.Semantic.DeepEqual(updated.Spec, expected.Spec)).To(BeTrue())
 		}
+	})
+
+	It("rejects a zero-chain Dynamo minimum before applying ranks and recovers after correction", func() {
+		plan.Spec.Ranks[0].MinChains = 0
+		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
+		waitPlanCondition(plan, "Applied", metav1.ConditionFalse)
+		Expect(meta.FindStatusCondition(plan.Status.Conditions, "Applied").Message).
+			To(ContainSubstring("1 <= min-chains <= max-chains"))
+		Expect(plan.Status.Ranks).To(BeEmpty())
+		var deployments dynamov1beta1.DynamoGraphDeploymentList
+		Expect(k8sClient.List(ctx, &deployments, client.MatchingLabels{
+			inference.PlanUIDLabel: string(plan.UID),
+		})).To(Succeed())
+		Expect(deployments.Items).To(BeEmpty())
+		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
+			p.Spec.Ranks[0].MinChains = 1
+		})
+		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 	})
 
 	It("retains resolved profiles across edits, new ranks and DGD recreation", func() {
@@ -128,6 +169,7 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		profile := &plannerv1alpha1.InferenceProfile{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(profiles[0]), profile)).To(Succeed())
 		profile.Spec.Dynamo.Worker.Image = "example.com/custom-vllm:patched"
+		profile.Spec.Dynamo.Planner.Image = "example.com/custom-planner:patched"
 		Expect(k8sClient.Update(ctx, profile)).To(Succeed())
 		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
 			p.Spec.PlanID++
@@ -137,6 +179,8 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		newDGD := getDeployment(plan, plan.Spec.Ranks[1])
 		Expect(newDGD.GetComponentByName("worker").PodTemplate.Spec.Containers[0].Image).
 			To(Equal(profile.Spec.Dynamo.Worker.Image))
+		Expect(newDGD.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Image).
+			To(Equal(profile.Spec.Dynamo.Planner.Image))
 		retained := getDeployment(plan, plan.Spec.Ranks[0])
 		Expect(retained.ResourceVersion).To(Equal(before.ResourceVersion))
 
@@ -192,18 +236,21 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 	})
 
-	It("rejects changing execution configuration under an existing rank identity", func() {
+	DescribeTable("rejects changing execution configuration under an existing rank identity", func(change func(*plannerv1alpha1.RankSpec)) {
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 		before := getDeployment(plan, plan.Spec.Ranks[0])
 		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
 			p.Spec.PlanID++
-			p.Spec.Ranks[0].Model = "another/model"
+			change(&p.Spec.Ranks[0])
 		})
 		waitPlanCondition(plan, "Applied", metav1.ConditionFalse)
 		Expect(meta.FindStatusCondition(plan.Status.Conditions, "Applied").Message).To(ContainSubstring("new rank-id"))
 		Expect(getDeployment(plan, plan.Spec.Ranks[0]).ResourceVersion).To(Equal(before.ResourceVersion))
-	})
+	},
+		Entry("model", func(rank *plannerv1alpha1.RankSpec) { rank.Model = "another/model" }),
+		Entry("pool", func(rank *plannerv1alpha1.RankSpec) { rank.PoolID = "another-pool" }),
+	)
 
 	It("does not prune or scale existing ranks when a new rank fails validation", func() {
 		plan.Spec.Ranks = append(plan.Spec.Ranks, controllerRank("retained", true))
@@ -267,15 +314,25 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		Expect(plan.Status.Ranks).To(BeEmpty())
 	})
 
-	It("enforces the profile union and multinode PP constraint at admission", func() {
+	It("enforces the profile union, planner image and multinode PP constraint at admission", func() {
 		invalidProfile := defaultProfile()
 		invalidProfile.Name = "invalid"
 		invalidProfile.Spec.Dynamo = nil
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, invalidProfile))).To(BeTrue())
+		invalidProfile.Spec.Dynamo = defaultProfile().Spec.Dynamo
+		invalidProfile.Spec.Dynamo.Planner.Image = ""
 		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, invalidProfile))).To(BeTrue())
 		plan.Spec.Ranks[0].Parallelism = plannerv1alpha1.ParallelismSpec{TP: 1, PP: 1, SameNode: false}
 		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, plan))).To(BeTrue())
 	})
 })
+
+func plannerConfig(dgd *dynamov1beta1.DynamoGraphDeployment) map[string]any {
+	var config map[string]any
+	data := dgd.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Args[1]
+	ExpectWithOffset(1, json.Unmarshal([]byte(data), &config)).To(Succeed())
+	return config
+}
 
 func defaultProfile() *plannerv1alpha1.InferenceProfile {
 	data, err := os.ReadFile(filepath.Join("..", "..", "config", "profiles", "default-dynamo-vllm.yaml"))
@@ -287,7 +344,7 @@ func defaultProfile() *plannerv1alpha1.InferenceProfile {
 
 func controllerRank(id string, sameNode bool) plannerv1alpha1.RankSpec {
 	return plannerv1alpha1.RankSpec{
-		Type: "online", JobID: "job", RankID: id, PoolID: "ignored",
+		Type: "online", JobID: "job", RankID: id, PoolID: "pool",
 		NodeTypeID: "gpu-instance", Model: "Qwen/Qwen3-0.6B", MinChains: 1, MaxChains: 5,
 		Parallelism: plannerv1alpha1.ParallelismSpec{TP: 2, PP: 2, SameNode: sameNode},
 		Executors: plannerv1alpha1.ExecutorSpec{

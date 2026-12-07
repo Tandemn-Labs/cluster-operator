@@ -57,6 +57,9 @@ type DynamoProfileSpec struct {
 	Frontend DynamoComponentProfile `json:"frontend"`
 
 	// +required
+	Planner DynamoComponentProfile `json:"planner"`
+
+	// +required
 	Worker DynamoComponentProfile `json:"worker"`
 }
 
@@ -93,6 +96,7 @@ type DynamoComponentProfile struct {
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
+	// Leave unset for the planner; Dynamo manages its service account and RBAC.
 	// +optional
 	ServiceAccountName string `json:"service-account-name,omitempty"`
 

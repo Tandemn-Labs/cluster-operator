@@ -11,6 +11,8 @@ spec:
     runtime-version: "1.7.0"
     frontend:
       image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+    planner:
+      image: nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.0
     worker:
       image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
       resources:
