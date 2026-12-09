@@ -34,6 +34,9 @@ const executorIndex = "clusterplan.executors"
 // Configuration errors wait for a plan/profile update; API failures use the workqueue's backoff.
 type configurationError struct{ error }
 
+// Function to resolve the profile to use.
+// Matches a non-default profile that matches execution (framework + engine + engine version) plus single match only
+// If nothing found, return default profile
 func (r *ClusterPlanReconciler) resolveProfile(
 	ctx context.Context, executor plannerv1alpha1.ExecutorSpec, defaultName string,
 ) (*plannerv1alpha1.InferenceProfile, error) {
@@ -42,6 +45,9 @@ func (r *ClusterPlanReconciler) resolveProfile(
 	if err := r.APIReader.List(ctx, &profiles, client.InNamespace(r.WorkloadNamespace)); err != nil {
 		return nil, err
 	}
+
+	// Searches for not-default profile where execution matches (framework + engine + engine version)
+	// Fails if more than one match, else return the single match
 	var selected *plannerv1alpha1.InferenceProfile
 	for i := range profiles.Items {
 		profile := &profiles.Items[i]
@@ -59,6 +65,7 @@ func (r *ClusterPlanReconciler) resolveProfile(
 		return selected, nil
 	}
 
+	// If no custom profile found, return default
 	profile := &plannerv1alpha1.InferenceProfile{}
 	key := types.NamespacedName{Namespace: r.WorkloadNamespace, Name: defaultName}
 	if err := r.APIReader.Get(ctx, key, profile); err != nil {

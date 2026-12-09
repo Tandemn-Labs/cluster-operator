@@ -26,6 +26,7 @@ import (
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -33,6 +34,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
+)
+
+const (
+	testEngineVersion = "0.33.0"
+	testReadyReason   = "TestReady"
 )
 
 var _ = Describe("ClusterPlan reconciliation", func() {
@@ -72,7 +78,8 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 
 		single := getDeployment(plan, plan.Spec.Ranks[0])
 		multi := getDeployment(plan, plan.Spec.Ranks[1])
-		Expect(plan.Status.Ranks[0].Resource.APIVersion).To(Equal("nvidia.com/v1beta1"))
+		Expect(plan.Status.Ranks[0].Resources).To(HaveLen(1))
+		Expect(plan.Status.Ranks[0].Resources[0].APIVersion).To(Equal("nvidia.com/v1beta1"))
 		Expect(metav1.IsControlledBy(single, plan)).To(BeTrue())
 		Expect(single.GetComponentByName("worker").Multinode).To(BeNil())
 		Expect(multi.GetComponentByName("worker").Multinode.NodeCount).To(Equal(int32(2)))
@@ -88,8 +95,8 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 				To(Equal("gpu-instance"))
 			dgd.Status.State = dynamov1beta1.DGDStateSuccessful
 			dgd.Status.Conditions = []metav1.Condition{{
-				Type: "Ready", Status: metav1.ConditionTrue, Reason: "TestReady",
-				Message: "test readiness", LastTransitionTime: metav1.Now(),
+				Type: plannerv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: testReadyReason,
+				Message: "test readiness", LastTransitionTime: metav1.Now(), ObservedGeneration: dgd.Generation,
 			}}
 			Expect(k8sClient.Status().Update(ctx, dgd)).To(Succeed())
 		}
@@ -102,20 +109,13 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		waitPlanCondition(plan, "Ready", metav1.ConditionTrue)
 	})
 
-	It("uses rank-derived planner bounds and preserves worker settings across plan revisions", func() {
+	It("uses rank-derived planner bounds and preserves autoscaled worker replicas across plan revisions", func() {
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 		before := getDeployment(plan, plan.Spec.Ranks[0])
 		autoscaled := before.DeepCopy()
 		worker := autoscaled.GetComponentByName("worker")
 		worker.Replicas = new(int32(4))
-		worker.Multinode = &dynamov1beta1.MultinodeSpec{NodeCount: 3}
-		container := &worker.PodTemplate.Spec.Containers[0]
-		container.Resources.Requests[inference.GPUResource] = resource.MustParse("1")
-		container.Resources.Limits[inference.GPUResource] = resource.MustParse("1")
-		container.Args = []string{
-			"--model", plan.Spec.Ranks[0].Model, "--tensor-parallel-size", "1", "--pipeline-parallel-size", "3",
-		}
 		Expect(k8sClient.Patch(ctx, autoscaled, client.MergeFrom(before))).To(Succeed())
 		before = autoscaled
 		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
@@ -153,13 +153,93 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		}
 	})
 
+	It("repairs live drift through resource watches and retains downstream failure diagnostics", func() {
+		profile := profiles[0]
+		profile.Spec.ResourceMetadata.Labels = map[string]string{"team": "inference"}
+		profile.Spec.Dynamo.Frontend.Env = []corev1.EnvVar{{
+			Name: "LOCAL_NAMESPACE", ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
+			},
+		}}
+		profile.Spec.Dynamo.Worker.Env = []corev1.EnvVar{{
+			Name: "MODEL_ACCESS", ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{Name: "access", Key: "token"},
+			},
+		}}
+		Expect(k8sClient.Update(ctx, profile)).To(Succeed())
+		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
+		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
+		before := getDeployment(plan, plan.Spec.Ranks[0])
+		autoscaled := before.DeepCopy()
+		autoscaled.GetComponentByName("worker").Replicas = new(int32(4))
+		Expect(k8sClient.Patch(ctx, autoscaled, client.MergeFrom(before))).To(Succeed())
+		autoscaled.Status.ObservedGeneration = autoscaled.Generation
+		autoscaled.Status.State = dynamov1beta1.DGDStateSuccessful
+		autoscaled.Status.Conditions = []metav1.Condition{{
+			Type: plannerv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: testReadyReason, Message: "Ready",
+			ObservedGeneration: autoscaled.Generation, LastTransitionTime: metav1.Now(),
+		}}
+		Expect(k8sClient.Status().Update(ctx, autoscaled)).To(Succeed())
+		waitPlanCondition(plan, "Ready", metav1.ConditionTrue)
+
+		drifted := autoscaled.DeepCopy()
+		worker := drifted.GetComponentByName("worker")
+		worker.Multinode = &dynamov1beta1.MultinodeSpec{NodeCount: 3}
+		worker.PodTemplate.Spec.NodeSelector[inference.InstanceTypeLabel] = "wrong-instance"
+		main := &worker.PodTemplate.Spec.Containers[0]
+		main.Image = "example.com/wrong:1.7.0"
+		main.Args = []string{"--model", "wrong/model"}
+		main.Resources.Requests[inference.GPUResource] = resource.MustParse("1")
+		main.Resources.Limits[inference.GPUResource] = resource.MustParse("1")
+		main.Env = nil
+		drifted.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Args[1] = "{"
+		drifted.Labels["team"] = "wrong"
+		drifted.Annotations[inference.RankAnnotation] = "wrong-rank"
+		drifted.Annotations["nvidia.com/dynamo-operator-origin-version"] = "1.7.0"
+		Expect(k8sClient.Patch(ctx, drifted, client.MergeFrom(autoscaled))).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			repaired := getDeployment(plan, plan.Spec.Ranks[0])
+			g.Expect(repaired.UID).To(Equal(autoscaled.UID))
+			g.Expect(equality.Semantic.DeepEqual(repaired.Spec, autoscaled.Spec)).To(BeTrue())
+			g.Expect(repaired.Labels["team"]).To(Equal("inference"))
+			g.Expect(repaired.Annotations[inference.RankAnnotation]).To(Equal(plan.Spec.Ranks[0].RankID))
+			g.Expect(repaired.Annotations["nvidia.com/dynamo-operator-origin-version"]).To(Equal("1.7.0"))
+		}).Should(Succeed())
+		waitPlanCondition(plan, "Ready", metav1.ConditionFalse)
+		Expect(meta.FindStatusCondition(plan.Status.Ranks[0].Conditions, "Ready").Status).To(Equal(metav1.ConditionUnknown))
+
+		repaired := getDeployment(plan, plan.Spec.Ranks[0])
+		repaired.Status.Conditions = []metav1.Condition{{
+			Type: plannerv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: "InsufficientCapacity", Message: "No GPU capacity",
+			ObservedGeneration: repaired.Generation, LastTransitionTime: metav1.Now(),
+		}}
+		Expect(k8sClient.Status().Update(ctx, repaired)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(plan), plan)).To(Succeed())
+			condition := meta.FindStatusCondition(plan.Status.Ranks[0].Conditions, "Ready")
+			g.Expect(condition.Reason).To(Equal("InsufficientCapacity"))
+			g.Expect(condition.Message).To(Equal("No GPU capacity"))
+		}).Should(Succeed())
+		repaired.Status.ObservedGeneration = repaired.Generation
+		repaired.Status.Conditions[0].Status = metav1.ConditionTrue
+		repaired.Status.Conditions[0].Reason = testReadyReason
+		Expect(k8sClient.Status().Update(ctx, repaired)).To(Succeed())
+		waitPlanCondition(plan, "Ready", metav1.ConditionTrue)
+		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) { p.Spec.PlanID++ })
+		waitPlanCondition(plan, "Ready", metav1.ConditionTrue)
+		Expect(getDeployment(plan, plan.Spec.Ranks[0]).ResourceVersion).To(Equal(repaired.ResourceVersion))
+	})
+
 	It("rejects a zero-chain Dynamo minimum before applying ranks and recovers after correction", func() {
 		plan.Spec.Ranks[0].MinChains = 0
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionFalse)
 		Expect(meta.FindStatusCondition(plan.Status.Conditions, "Applied").Message).
 			To(ContainSubstring("1 <= min-chains <= max-chains"))
-		Expect(plan.Status.Ranks).To(BeEmpty())
+		Expect(plan.Status.Ranks).To(HaveLen(1))
+		Expect(plan.Status.Ranks[0].Resolution).To(BeNil())
+		Expect(meta.FindStatusCondition(plan.Status.Ranks[0].Conditions, "Applied").Reason).To(Equal("BuildFailed"))
 		var deployments dynamov1beta1.DynamoGraphDeploymentList
 		Expect(k8sClient.List(ctx, &deployments, client.MatchingLabels{
 			inference.PlanUIDLabel: string(plan.UID),
@@ -212,7 +292,8 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		}
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionFalse)
-		Expect(plan.Status.Ranks).To(BeEmpty())
+		Expect(plan.Status.Ranks).To(HaveLen(1))
+		Expect(plan.Status.Ranks[0].Resolution).To(BeNil())
 		Expect(meta.FindStatusCondition(plan.Status.Conditions, "Applied").Message).
 			To(ContainSubstring("multiple custom profiles"))
 		Expect(k8sClient.Delete(ctx, profiles[2])).To(Succeed())
@@ -220,7 +301,7 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		dgd := getDeployment(plan, plan.Spec.Ranks[0])
 		Expect(dgd.GetComponentByName("worker").PodTemplate.Spec.Containers[0].Image).
 			To(Equal(profiles[1].Spec.Dynamo.Worker.Image))
-		Expect(plan.Status.Ranks[0].ProfileName).To(Equal("custom-one"))
+		Expect(plan.Status.Ranks[0].Resolution.ProfileName).To(Equal("custom-one"))
 	})
 
 	It("waits for a missing default profile to be installed", func() {
@@ -228,7 +309,10 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionFalse)
 		Expect(meta.FindStatusCondition(plan.Status.Conditions, "Applied").Message).To(ContainSubstring("missing"))
-		Expect(plan.Status.Ranks).To(BeEmpty())
+		Expect(plan.Status.Ranks).To(HaveLen(1))
+		Expect(plan.Status.Ranks[0].Resolution).To(BeNil())
+		Expect(plan.Status.Ranks[0].Resources).To(BeEmpty())
+		Expect(meta.FindStatusCondition(plan.Status.Ranks[0].Conditions, "Applied").Reason).To(Equal("ProfileResolutionFailed"))
 		profile := defaultProfile()
 		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
@@ -240,7 +324,7 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		waitPlanCondition(plan, "Applied", metav1.ConditionFalse)
 		Expect(meta.FindStatusCondition(plan.Status.Conditions, "Applied").Message).To(ContainSubstring("incompatible"))
 		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
-			p.Spec.Ranks[0].Executors.EngineVersion = "0.33.0"
+			p.Spec.Ranks[0].Executors.EngineVersion = testEngineVersion
 		})
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 	})
@@ -261,34 +345,43 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		Entry("pool", func(rank *plannerv1alpha1.RankSpec) { rank.PoolID = "another-pool" }),
 	)
 
-	It("does not prune or scale existing ranks when a new rank fails validation", func() {
+	It("scales valid ranks and deletes removed ranks even when another rank fails validation", func() {
 		plan.Spec.Ranks = append(plan.Spec.Ranks, controllerRank("retained", true))
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 		old := getDeployment(plan, plan.Spec.Ranks[0])
 		retained := getDeployment(plan, plan.Spec.Ranks[1])
 		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
-			p.Spec.Ranks = p.Spec.Ranks[1:]
-			p.Spec.Ranks[0].MinChains = 2
+			kept := p.Spec.Ranks[1]
+			kept.MinChains = 2
 			unsupported := controllerRank("batch", true)
 			unsupported.Type = "batch"
-			p.Spec.Ranks = append(p.Spec.Ranks, unsupported)
+			p.Spec.Ranks = []plannerv1alpha1.RankSpec{unsupported, kept}
 		})
 		waitPlanCondition(plan, "Applied", metav1.ConditionFalse)
-		for _, before := range []*dynamov1beta1.DynamoGraphDeployment{old, retained} {
-			var after dynamov1beta1.DynamoGraphDeployment
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(before), &after)).To(Succeed())
-			Expect(after.ResourceVersion).To(Equal(before.ResourceVersion))
-		}
+		Expect(plan.Status.Ranks[0].Resolution).To(BeNil())
+		Expect(meta.FindStatusCondition(plan.Status.Ranks[0].Conditions, "Applied").Reason).To(Equal("UnsupportedExecutor"))
+		Expect(meta.IsStatusConditionTrue(plan.Status.Ranks[1].Conditions, "Applied")).To(BeTrue())
+		updated := getDeployment(plan, plan.Spec.Ranks[1])
+		Expect(updated.UID).To(Equal(retained.UID))
+		Expect(plannerConfig(updated)["min_endpoint"]).To(Equal(float64(2)))
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &dynamov1beta1.DynamoGraphDeployment{}))
+		}).Should(BeTrue())
+		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
+			p.Spec.Ranks[0].Type = "online"
+		})
+		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 	})
 
-	It("never adopts a collision or prunes after an apply failure, then recovers and cleans up", func() {
+	It("never adopts a collision, independently prunes removed ranks, then recovers", func() {
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		waitPlanCondition(plan, "Applied", metav1.ConditionTrue)
 		old := getDeployment(plan, plan.Spec.Ranks[0])
 		replacement := controllerRank("replacement", true)
-		collision, err := (inference.Dynamo{}).Build(plan, replacement, &profiles[0].Spec)
+		resources, err := (inference.Dynamo{}).Build(plan, replacement, &profiles[0].Spec)
 		Expect(err).NotTo(HaveOccurred())
+		collision := resources[0].Object
 		collision.SetNamespace(testNamespace)
 		Expect(k8sClient.Create(ctx, collision)).To(Succeed())
 		updatePlan(plan, func(p *plannerv1alpha1.ClusterPlan) {
@@ -296,7 +389,9 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		})
 		waitPlanCondition(plan, "Applied", metav1.ConditionFalse)
 		var existing dynamov1beta1.DynamoGraphDeployment
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &existing)).To(Succeed())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &existing))
+		}).Should(BeTrue())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(collision), &existing)).To(Succeed())
 		Expect(existing.OwnerReferences).To(BeEmpty())
 		Expect(k8sClient.Delete(ctx, collision)).To(Succeed())
@@ -320,6 +415,7 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(managed), &existing))
 		}).Should(BeTrue())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(foreign), &existing)).To(Succeed())
+		waitPlanCondition(plan, "Ready", metav1.ConditionTrue)
 		Expect(plan.Status.Ranks).To(BeEmpty())
 	})
 
@@ -357,7 +453,7 @@ func controllerRank(id string, sameNode bool) plannerv1alpha1.RankSpec {
 		NodeTypeID: "gpu-instance", Model: "Qwen/Qwen3-0.6B", MinChains: 1, MaxChains: 5,
 		Parallelism: plannerv1alpha1.ParallelismSpec{TP: 2, PP: 2, SameNode: sameNode},
 		Executors: plannerv1alpha1.ExecutorSpec{
-			Engine: "vllm", EngineVersion: "0.33.0", Framework: "nvidia-dynamo",
+			Engine: "vllm", EngineVersion: testEngineVersion, Framework: "nvidia-dynamo",
 		},
 	}
 }

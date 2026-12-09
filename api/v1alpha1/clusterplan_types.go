@@ -21,6 +21,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+const (
+	ConditionApplied = "Applied"
+	ConditionReady   = "Ready"
+)
+
 // ClusterPlanSpec defines the desired state of ClusterPlan.
 type ClusterPlanSpec struct {
 	// +kubebuilder:validation:Minimum=0
@@ -125,26 +130,44 @@ type ClusterPlanStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observed-generation,omitempty"`
 
-	// Ranks retains the initial profile resolution so recovery cannot change a rank's execution configuration.
+	// Ranks records desired ranks and retains removed ranks until their resources are deleted.
 	// +listType=map
 	// +listMapKey=job-id
 	// +listMapKey=rank-id
 	// +optional
 	Ranks []RankStatus `json:"ranks,omitempty"`
 
-	// Conditions distinguish Applied (resources accepted) from Ready (Dynamo reports ready).
+	// Conditions distinguish Applied (resources accepted) from Ready (all ranks ready and cleanup complete).
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// RankStatus records the immutable execution identity and resolved profile of a rank.
+// RankStatus combines a rank's frozen execution resolution with its latest reconciliation outcome.
 type RankStatus struct {
 	// +required
 	JobID string `json:"job-id"`
 	// +required
 	RankID string `json:"rank-id"`
+	// Resolution is checkpointed before resource creation and never changed for this rank.
+	// Absent resolution means initialization has not succeeded yet.
+	// +optional
+	Resolution *RankResolution `json:"resolution,omitempty"`
+	// Resources is the checkpointed inventory, not evidence of successful creation.
+	// +listType=map
+	// +listMapKey=key
+	// +optional
+	Resources []RankResourceReference `json:"resources,omitempty"`
+	// Conditions describe Applied and Ready for the observed ClusterPlan generation.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// RankResolution freezes the validated execution identity and cluster-local profile.
+type RankResolution struct {
 	// +required
 	ExecutionHash string `json:"execution-hash"`
 	// +required
@@ -154,12 +177,14 @@ type RankStatus struct {
 	// Profile is a snapshot, including for pre-installed defaults that may later be upgraded.
 	// +required
 	Profile InferenceProfileSpec `json:"profile"`
-	// +required
-	Resource RankResourceReference `json:"resource"`
 }
 
-// RankResourceReference identifies the downstream resource owned by a rank.
+// RankResourceReference identifies one directly managed downstream resource.
 type RankResourceReference struct {
+	// Key is the adapter's stable logical identity, independent of collection order.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Key string `json:"key"`
 	// +required
 	APIVersion string `json:"api-version"`
 	// +required

@@ -308,8 +308,8 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(plan.Status.Ranks).To(HaveLen(2))
 			}).Should(Succeed())
 
-			firstName := plan.Status.Ranks[0].Resource.Name
-			secondName := plan.Status.Ranks[1].Resource.Name
+			firstName := plan.Status.Ranks[0].Resources[0].Name
+			secondName := plan.Status.Ranks[1].Resources[0].Name
 			before := readDGD(firstName)
 			Expect(before.Spec.Components).To(HaveLen(3))
 			Expect(before.GetComponentByName("planner").ComponentType).To(Equal(dynamov1beta1.ComponentTypePlanner))

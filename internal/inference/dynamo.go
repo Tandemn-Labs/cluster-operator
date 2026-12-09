@@ -17,6 +17,7 @@ limitations under the License.
 package inference
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -28,6 +29,7 @@ import (
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -58,7 +60,7 @@ func (Dynamo) Build(
 	plan *plannerv1alpha1.ClusterPlan,
 	rank plannerv1alpha1.RankSpec,
 	profile *plannerv1alpha1.InferenceProfileSpec,
-) (client.Object, error) {
+) ([]Resource, error) {
 	if err := validateDynamo(rank, profile); err != nil {
 		return nil, err
 	}
@@ -140,7 +142,73 @@ func (Dynamo) Build(
 	if _, err := (Dynamo{}).SetReplicas(dgd, rank); err != nil {
 		return nil, err
 	}
-	return dgd, nil
+	return []Resource{{Key: "graph", Object: dgd}}, nil
+}
+
+// Returns true if changes are required
+func (Dynamo) ReconcileResource(
+	live, desired client.Object, _ plannerv1alpha1.RankSpec,
+) (bool, error) {
+	liveDGD := live.(*dynamov1beta1.DynamoGraphDeployment)
+	desiredDGD := desired.(*dynamov1beta1.DynamoGraphDeployment).Spec.DeepCopy()
+	// Restart requests and DGDSA replica targets are operational state, not rank execution intent.
+	desiredDGD.Restart = liveDGD.Spec.Restart.DeepCopy()
+	// This loop searches for the worker component in the desired DGD, and change its replicas to match live
+	// Don't want replica differences to indicate execution drift
+	for i := range desiredDGD.Components {
+		component := &desiredDGD.Components[i]
+		current := liveDGD.GetComponentByName(component.ComponentName)
+		if current == nil {
+			continue
+		}
+		if component.ComponentName == workerComponent {
+			component.Replicas = current.Replicas
+		}
+	}
+
+	actual, normalized := liveDGD.Spec.DeepCopy(), desiredDGD.DeepCopy()
+	normalizeDynamoSpec(actual)
+	normalizeDynamoSpec(normalized)
+	if equality.Semantic.DeepEqual(actual, normalized) {
+		return false, nil
+	}
+	liveDGD.Spec = *desiredDGD
+	return true, nil
+}
+
+// Modifies the DGD spec in-place to prepare it for comparison
+// Normalizes the component ordering and the JSON in the config field of the planner component
+func normalizeDynamoSpec(spec *dynamov1beta1.DynamoGraphDeploymentSpec) {
+	slices.SortFunc(spec.Components, func(a, b dynamov1beta1.DynamoComponentDeploymentSharedSpec) int {
+		return cmp.Compare(a.ComponentName, b.ComponentName)
+	})
+	for i := range spec.Components {
+		component := &spec.Components[i]
+
+		// Only process planner component and podTemplate can't be nil
+		if component.ComponentName != plannerComponent || component.PodTemplate == nil {
+			continue
+		}
+		for j := range component.PodTemplate.Spec.Containers {
+			container := &component.PodTemplate.Spec.Containers[j]
+			// Only process the main container
+			if container.Name != dynamov1beta1.MainContainerName {
+				continue
+			}
+			index := slices.Index(container.Args, plannerConfigArgument)
+			if index < 0 || index+1 >= len(container.Args) {
+				continue
+			}
+
+			// Unmarshaling and marshaling the JSON back sorts the top-level keys
+			var config map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(container.Args[index+1]), &config); err != nil || config == nil {
+				continue
+			}
+			data, _ := json.Marshal(config)
+			container.Args[index+1] = string(data)
+		}
+	}
 }
 
 func (Dynamo) SetReplicas(object client.Object, rank plannerv1alpha1.RankSpec) (bool, error) {
@@ -204,17 +272,23 @@ func componentMainContainer(dgd *dynamov1beta1.DynamoGraphDeployment, name strin
 	return nil, fmt.Errorf("DGD %s/%s has no %s main container", dgd.Namespace, dgd.Name, name)
 }
 
-func (Dynamo) Ready(object client.Object) bool {
-	dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
-	if dgd.Status.ObservedGeneration < dgd.Generation {
-		return false
-	}
+func (Dynamo) Readiness(resources []Resource) metav1.Condition {
+	dgd := resources[0].Object.(*dynamov1beta1.DynamoGraphDeployment)
 	for _, condition := range dgd.Status.Conditions {
-		if condition.Type == "Ready" {
-			return condition.Status == metav1.ConditionTrue
+		if condition.Type == plannerv1alpha1.ConditionReady {
+			if condition.ObservedGeneration < dgd.Generation ||
+				(condition.Status == metav1.ConditionTrue && dgd.Status.ObservedGeneration < dgd.Generation) {
+				return metav1.Condition{
+					Status: metav1.ConditionUnknown, Reason: "WaitingForObservation",
+					Message: "Waiting for Dynamo to observe the current resource generation",
+				}
+			}
+			return metav1.Condition{Status: condition.Status, Reason: condition.Reason, Message: condition.Message}
 		}
 	}
-	return false
+	return metav1.Condition{
+		Status: metav1.ConditionUnknown, Reason: "WaitingForReadiness", Message: "Dynamo has not reported readiness",
+	}
 }
 
 // Takes the DynamoComponentProfile of InferenceProfile and generates a PodTemplateSpec for that component

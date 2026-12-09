@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -31,15 +32,23 @@ const (
 	RankAnnotation  = "planner.tandemn.com/rank-id"
 )
 
-// Adapter renders a rank and updates its scaling settings after the resource exists.
+// Resource is a namespaced resource with a stable adapter-local key.
+type Resource struct {
+	Key    string
+	Object client.Object
+}
+
+// Adapter renders and converges the resources of one rank without Kubernetes I/O.
 // min-chains = max-chains imply a fixed chain count, mainly used for batch execution.
 type Adapter interface {
 	DefaultProfileName() string
-	Build(*plannerv1alpha1.ClusterPlan, plannerv1alpha1.RankSpec, *plannerv1alpha1.InferenceProfileSpec) (client.Object, error)
-	// SetReplicas derives scaling settings from rank while preserving execution configuration
-	// and externally managed replica counts.
-	SetReplicas(object client.Object, rank plannerv1alpha1.RankSpec) (changed bool, err error)
-	Ready(client.Object) bool
+	// Build returns resources in apply order; keys and kinds must stay stable for a resolved rank.
+	Build(*plannerv1alpha1.ClusterPlan, plannerv1alpha1.RankSpec, *plannerv1alpha1.InferenceProfileSpec) ([]Resource, error)
+	// ReconcileResource repairs live execution/scaling fields in memory, preserving externally managed state.
+	// It must not mutate desired. The controller reconciles desired metadata and persists changes.
+	ReconcileResource(live, desired client.Object, rank plannerv1alpha1.RankSpec) (changed bool, err error)
+	// Readiness supplies Status, Reason and Message; the controller supplies the ClusterPlan generation.
+	Readiness([]Resource) metav1.Condition
 }
 
 // ForRank selects the implementation of the requested executor.

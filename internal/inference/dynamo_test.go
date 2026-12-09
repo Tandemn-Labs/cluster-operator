@@ -101,7 +101,10 @@ func TestDynamoTopology(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
+			if len(object) != 1 || object[0].Key != "graph" {
+				t.Fatal("expected one graph resource")
+			}
+			dgd := object[0].Object.(*dynamov1beta1.DynamoGraphDeployment)
 			if len(dgd.Spec.Components) != 3 {
 				t.Fatal("expected frontend, planner and worker components")
 			}
@@ -155,7 +158,7 @@ func TestDynamoPlanner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	planner := object.(*dynamov1beta1.DynamoGraphDeployment).GetComponentByName(plannerComponent)
+	planner := object[0].Object.(*dynamov1beta1.DynamoGraphDeployment).GetComponentByName(plannerComponent)
 	container := planner.PodTemplate.Spec.Containers[0]
 	gpus := container.Resources.Limits[GPUResource]
 	if planner.ComponentType != dynamov1beta1.ComponentTypePlanner || *planner.Replicas != 1 || gpus.Value() != 0 {
@@ -195,7 +198,7 @@ func TestDynamoPlannerConfigArgument(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
+			dgd := object[0].Object.(*dynamov1beta1.DynamoGraphDeployment)
 			planner := &dgd.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0]
 			wantConfig := plannerConfig(t, dgd)
 			planner.Args = append(slices.Clone(tc.before), planner.Args...)
@@ -247,7 +250,7 @@ func TestDynamoChainBounds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dgd := object.(*dynamov1beta1.DynamoGraphDeployment)
+			dgd := object[0].Object.(*dynamov1beta1.DynamoGraphDeployment)
 			worker := dgd.GetComponentByName(workerComponent)
 			worker.Replicas = new(int32(4))
 			if layout.gpuLimit != "" {
@@ -324,7 +327,7 @@ func TestDynamoRejectsInvalidBoundsUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	valid := object.(*dynamov1beta1.DynamoGraphDeployment)
+	valid := object[0].Object.(*dynamov1beta1.DynamoGraphDeployment)
 	for _, bounds := range [][2]int32{{0, 5}, {-1, 5}, {3, 2}, {0, 0}} {
 		rank := testRank()
 		rank.MinChains, rank.MaxChains = bounds[0], bounds[1]
@@ -442,7 +445,7 @@ func TestDynamoArgumentBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	container := object.(*dynamov1beta1.DynamoGraphDeployment).GetComponentByName(workerComponent).PodTemplate.Spec.Containers[0]
+	container := object[0].Object.(*dynamov1beta1.DynamoGraphDeployment).GetComponentByName(workerComponent).PodTemplate.Spec.Containers[0]
 	if !reflect.DeepEqual(container.Command, []string{"python3", "-m", "dynamo.vllm"}) {
 		t.Fatal("engine arguments must not be interpolated into a shell command")
 	}
