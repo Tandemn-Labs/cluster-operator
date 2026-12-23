@@ -42,6 +42,8 @@ type Resource struct {
 // min-chains = max-chains imply a fixed chain count, mainly used for batch execution.
 type Adapter interface {
 	DefaultProfileName() string
+	// PodRequirements describes one chain using the same topology as Build.
+	PodRequirements(plannerv1alpha1.RankSpec) ([]plannerv1alpha1.PodRequirement, error)
 	// Build returns resources in apply order; keys and kinds must stay stable for a resolved rank.
 	Build(*plannerv1alpha1.ClusterPlan, plannerv1alpha1.RankSpec, *plannerv1alpha1.InferenceProfileSpec) ([]Resource, error)
 	// ReconcileResource repairs live execution/scaling fields in memory, preserving externally managed state.

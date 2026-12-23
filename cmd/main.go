@@ -19,9 +19,15 @@ package main
 import (
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
+	"strings"
 
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -38,6 +44,8 @@ import (
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
 	"github.com/Tandemn-Labs/cluster-operator/internal/controller"
+	"github.com/Tandemn-Labs/cluster-operator/internal/resourcemap"
+	rm "github.com/Tandemn-Labs/tdcp/resource-map/bindings/go/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -51,6 +59,7 @@ func init() {
 
 	utilruntime.Must(plannerv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(dynamov1beta1.AddToScheme(scheme))
+	utilruntime.Must(apiextensionsv1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -66,6 +75,9 @@ func main() {
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
 	var workloadNamespace string
+	var resourceMapEndpoint string
+	flag.StringVar(&resourceMapEndpoint, "resource-map-endpoint", "",
+		"Required plaintext gRPC endpoint for the resource map service (host:port).")
 	flag.StringVar(&workloadNamespace, "workload-namespace", "default",
 		"Namespace containing InferenceProfiles and new inference workloads.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -93,6 +105,11 @@ func main() {
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
+	resourceMapEndpoint = strings.TrimSpace(resourceMapEndpoint)
+	if resourceMapEndpoint == "" {
+		fmt.Fprintln(os.Stderr, "--resource-map-endpoint is required")
+		os.Exit(2)
+	}
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -193,6 +210,23 @@ func main() {
 		WorkloadNamespace: workloadNamespace,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "clusterplan")
+		os.Exit(1)
+	}
+	connection, err := grpc.NewClient(resourceMapEndpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		setupLog.Error(err, "Failed to initialize resource map client")
+		os.Exit(1)
+	}
+	defer func() {
+		if err := connection.Close(); err != nil {
+			setupLog.Error(err, "Failed to close resource map connection")
+		}
+	}()
+	if err := mgr.Add(&resourcemap.Reporter{
+		Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Cache: mgr.GetCache(),
+		Submitter: rm.NewResourceMapServiceClient(connection),
+	}); err != nil {
+		setupLog.Error(err, "Failed to register resource map reporter")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

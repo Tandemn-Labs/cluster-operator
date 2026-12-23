@@ -5,6 +5,21 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - nodes
+  - pods
+  verbs:
+  - get
+  - list
+- apiGroups:
+  - apiextensions.k8s.io
+  resources:
+  - customresourcedefinitions
+  verbs:
+  - get
+  - list
+- apiGroups:
   - nvidia.com
   resources:
   - dynamographdeployments
@@ -19,6 +34,7 @@ rules:
   - planner.tandemn.com
   resources:
   - clusterplans
+  - clusterprofiles
   - inferenceprofiles
   verbs:
   - get
@@ -34,6 +50,7 @@ rules:
   - planner.tandemn.com
   resources:
   - clusterplans/status
+  - clusterprofiles/status
   verbs:
   - get
   - patch

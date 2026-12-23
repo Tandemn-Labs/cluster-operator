@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -56,12 +57,42 @@ func (Dynamo) DefaultProfileName() string {
 	return DefaultDynamoProfile
 }
 
+func (Dynamo) PodRequirements(rank plannerv1alpha1.RankSpec) ([]plannerv1alpha1.PodRequirement, error) {
+	if rank.Parallelism.TP < 1 || rank.Parallelism.PP < 1 ||
+		(!rank.Parallelism.SameNode && rank.Parallelism.PP == 1) {
+		return nil, fmt.Errorf("invalid parallelism: tp and pp must be positive; same-node=false requires pp > 1")
+	}
+	count, gpus := int32(1), int64(rank.Parallelism.TP)
+	if rank.Parallelism.SameNode {
+		gpus *= int64(rank.Parallelism.PP)
+	} else {
+		count = rank.Parallelism.PP
+	}
+	if gpus > math.MaxUint32 {
+		return nil, fmt.Errorf("per-pod GPU requirement exceeds uint32")
+	}
+	if count > 1024 {
+		return nil, fmt.Errorf("a chain cannot exceed 1024 pods in the rank status object")
+	}
+	requirements := make([]plannerv1alpha1.PodRequirement, count)
+	for i := range requirements {
+		requirements[i] = plannerv1alpha1.PodRequirement{
+			PoolID: rank.PoolID, NodeTypeID: rank.NodeTypeID, AcceleratorCount: uint32(gpus),
+		}
+	}
+	return requirements, nil
+}
+
 func (Dynamo) Build(
 	plan *plannerv1alpha1.ClusterPlan,
 	rank plannerv1alpha1.RankSpec,
 	profile *plannerv1alpha1.InferenceProfileSpec,
 ) ([]Resource, error) {
 	if err := validateDynamo(rank, profile); err != nil {
+		return nil, err
+	}
+	requirements, err := (Dynamo{}).PodRequirements(rank)
+	if err != nil {
 		return nil, err
 	}
 	args, err := workerArgs(rank)
@@ -79,12 +110,10 @@ func (Dynamo) Build(
 	}
 	worker.Spec.NodeSelector[InstanceTypeLabel] = rank.NodeTypeID
 
-	gpus := int64(rank.Parallelism.TP)
+	gpus := int64(requirements[0].AcceleratorCount)
 	var multinode *dynamov1beta1.MultinodeSpec
-	if rank.Parallelism.SameNode {
-		gpus *= int64(rank.Parallelism.PP)
-	} else {
-		multinode = &dynamov1beta1.MultinodeSpec{NodeCount: rank.Parallelism.PP}
+	if len(requirements) > 1 {
+		multinode = &dynamov1beta1.MultinodeSpec{NodeCount: int32(len(requirements))}
 	}
 	resources := &worker.Spec.Containers[0].Resources
 	if resources.Requests == nil {

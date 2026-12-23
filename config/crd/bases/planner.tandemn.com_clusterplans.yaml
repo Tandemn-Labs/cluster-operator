@@ -304,6 +304,32 @@ spec:
                       properties:
                         execution-hash:
                           type: string
+                        pod-requirements:
+                          description: Ordered accelerator-bearing pods in one chain,
+                            not replica counts.
+                          items:
+                            description: PodRequirement is the frozen placement and
+                              GPU footprint of one logical pod.
+                            properties:
+                              accelerator-count:
+                                format: int32
+                                minimum: 1
+                                type: integer
+                              node-type-id:
+                                minLength: 1
+                                type: string
+                              pool-id:
+                                minLength: 1
+                                type: string
+                            required:
+                            - accelerator-count
+                            - node-type-id
+                            - pool-id
+                            type: object
+                          maxItems: 1024
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: atomic
                         profile:
                           description: Profile is a snapshot, including for pre-installed
                             defaults that may later be upgraded.
@@ -1349,11 +1375,20 @@ spec:
                           type: integer
                         profile-name:
                           type: string
+                        workload-type:
+                          description: Retained for reporting while removed ranks
+                            drain.
+                          enum:
+                          - online
+                          - batch
+                          type: string
                       required:
                       - execution-hash
+                      - pod-requirements
                       - profile
                       - profile-generation
                       - profile-name
+                      - workload-type
                       type: object
                     resources:
                       description: Resources is the checkpointed inventory, not evidence

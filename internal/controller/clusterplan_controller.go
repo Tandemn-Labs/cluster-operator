@@ -25,6 +25,7 @@ import (
 	"time"
 
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -57,6 +58,7 @@ type ClusterPlanReconciler struct {
 // +kubebuilder:rbac:groups=planner.tandemn.com,resources=clusterplans/finalizers,verbs=update
 // +kubebuilder:rbac:groups=planner.tandemn.com,resources=inferenceprofiles,verbs=get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=dynamographdeployments,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
 
 // Reconcile converges desired ranks and deletes removed ranks independently.
 func (r *ClusterPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -194,7 +196,13 @@ func (r *ClusterPlanReconciler) reconcileRank(
 		resolution = &plannerv1alpha1.RankResolution{
 			ExecutionHash: inference.ExecutionHash(rankSpec),
 			ProfileName:   profile.Name, ProfileGeneration: profile.Generation,
-			Profile: *profile.Spec.DeepCopy(),
+			Profile:      *profile.Spec.DeepCopy(),
+			WorkloadType: rankSpec.Type,
+		}
+		resolution.PodRequirements, err = adapter.PodRequirements(rankSpec)
+		if err != nil {
+			setRankNotApplied(rankStatus, plan.Generation, "BuildFailed", err.Error())
+			return false, &configurationError{err}
 		}
 	}
 
@@ -437,6 +445,19 @@ func (r *ClusterPlanReconciler) deleteRank(
 		uid := resource.GetUID()
 		if err := r.Delete(ctx, resource, client.Preconditions{UID: &uid}); client.IgnoreNotFound(err) != nil {
 			failures = append(failures, fmt.Errorf("deleting %s %s: %w", reference.Kind, key, err))
+		}
+	}
+	// A deleted DGD can leave descendant Pods draining after the direct inventory is gone.
+	var pods corev1.PodList
+	if err := r.APIReader.List(ctx, &pods, client.MatchingLabels{inference.PlanUIDLabel: string(plan.UID)}); err != nil {
+		failures = append(failures, fmt.Errorf("reading draining pods: %w", err))
+	} else {
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if !inference.PodIsTerminal(pod) &&
+				inference.PodBelongsToRank(pod, string(plan.UID), state.JobID, state.RankID) {
+				pending = true
+			}
 		}
 	}
 	return pending, errors.Join(failures...)

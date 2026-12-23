@@ -1,0 +1,17 @@
+{
+  "nvidia-dynamo": [
+    { "group": "grove.io", "kind": "PodClique" },
+    { "group": "grove.io", "kind": "PodCliqueScalingGroup" },
+    { "group": "grove.io", "kind": "PodCliqueSet" },
+    { "group": "leaderworkerset.x-k8s.io", "kind": "LeaderWorkerSet" },
+    { "group": "nvidia.com", "kind": "DynamoComponentDeployment" },
+    { "group": "nvidia.com", "kind": "DynamoGraphDeployment" },
+    { "group": "nvidia.com", "kind": "DynamoGraphDeploymentCandidate" },
+    { "group": "nvidia.com", "kind": "DynamoGraphDeploymentRequest" },
+    { "group": "nvidia.com", "kind": "DynamoGraphDeploymentRun" },
+    { "group": "nvidia.com", "kind": "DynamoGraphDeploymentScalingAdapter" },
+    { "group": "nvidia.com", "kind": "DynamoModel" },
+    { "group": "nvidia.com", "kind": "DynamoPoolRelay" },
+    { "group": "nvidia.com", "kind": "DynamoWorkerMetadata" }
+  ]
+}

@@ -1,0 +1,20 @@
+apiVersion: planner.tandemn.com/v1alpha1
+kind: ClusterProfile
+metadata:
+  name: default
+spec:
+  cluster:
+    cluster-id: gcp-us-east1-main
+    display-name: GCP inference cluster
+    provider: gcp
+    region: us-east1
+  installed-components:
+    - name: nvidia-dynamo
+      version: "1.7.0"
+  node-discovery:
+    selector:
+      matchLabels:
+        planner.tandemn.com/visible: "true"
+  gcp: {}
+  intra-node-interconnect-overrides:
+    g4-standard-384: pcie-gen5

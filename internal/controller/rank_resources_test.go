@@ -126,6 +126,10 @@ type twoResourceAdapter struct{}
 
 func (twoResourceAdapter) DefaultProfileName() string { return inference.DefaultDynamoProfile }
 
+func (twoResourceAdapter) PodRequirements(rank plannerv1alpha1.RankSpec) ([]plannerv1alpha1.PodRequirement, error) {
+	return (inference.Dynamo{}).PodRequirements(rank)
+}
+
 func (twoResourceAdapter) Build(
 	plan *plannerv1alpha1.ClusterPlan, rank plannerv1alpha1.RankSpec, profile *plannerv1alpha1.InferenceProfileSpec,
 ) ([]inference.Resource, error) {
@@ -627,5 +631,81 @@ func TestReconcileNoOpDoesNotWriteStatusOrResources(t *testing.T) {
 	}
 	if writes.creates != creates || writes.patches != patches || writes.statusPatches != statusPatches {
 		t.Fatal("a ready no-op wrote resources or status")
+	}
+}
+
+func TestRankFootprintIsCheckpointedAndFrozen(t *testing.T) {
+	r, plan, writes := fakeReconciler(t)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(plan)}
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	if err := writes.Get(t.Context(), client.ObjectKeyFromObject(plan), plan); err != nil {
+		t.Fatal(err)
+	}
+	resolution := plan.Status.Ranks[0].Resolution
+	if resolution.WorkloadType != plan.Spec.Ranks[0].Type || len(resolution.PodRequirements) != 1 ||
+		resolution.PodRequirements[0].AcceleratorCount != 4 {
+		t.Fatalf("rank checkpoint lacks its chain footprint: %v", resolution)
+	}
+	before := resolution.DeepCopy()
+	plan.Spec.Ranks[0].MinChains, plan.Spec.Ranks[0].MaxChains = 2, 9
+	if err := writes.Update(t.Context(), plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	if err := writes.Get(t.Context(), client.ObjectKeyFromObject(plan), plan); err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(before, plan.Status.Ranks[0].Resolution) {
+		t.Fatal("replica updates changed the frozen footprint")
+	}
+}
+
+func TestRemovedRankWaitsForDescendantPods(t *testing.T) {
+	r, plan, writes := fakeReconciler(t)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(plan)}
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{
+		Name: "worker", Namespace: unitWorkloadNamespace,
+		Labels:      map[string]string{inference.PlanUIDLabel: string(plan.UID)},
+		Annotations: map[string]string{inference.JobIDAnnotation: "job", inference.RankAnnotation: "rank"},
+	}
+	if err := writes.Client.Create(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := writes.Get(t.Context(), client.ObjectKeyFromObject(plan), plan); err != nil {
+		t.Fatal(err)
+	}
+	plan.Spec.Ranks = nil
+	if err := writes.Update(t.Context(), plan); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if result, err := r.Reconcile(t.Context(), request); err != nil || result.RequeueAfter == 0 {
+			t.Fatalf("descendant pods must keep rank cleanup pending: result=%v err=%v", result, err)
+		}
+	}
+	if err := writes.Get(t.Context(), client.ObjectKeyFromObject(plan), plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Status.Ranks) != 1 || len(plan.Status.Ranks[0].Resolution.PodRequirements) == 0 {
+		t.Fatal("cleanup discarded the source footprint before Pods released resources")
+	}
+	if err := writes.Client.Delete(t.Context(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	if err := writes.Get(t.Context(), client.ObjectKeyFromObject(plan), plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Status.Ranks) != 0 {
+		t.Fatal("finished cleanup retained the removed rank")
 	}
 }

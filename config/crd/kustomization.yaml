@@ -4,6 +4,7 @@
 resources:
 - bases/planner.tandemn.com_clusterplans.yaml
 - bases/planner.tandemn.com_inferenceprofiles.yaml
+- bases/planner.tandemn.com_clusterprofiles.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

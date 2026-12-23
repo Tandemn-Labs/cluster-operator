@@ -1,0 +1,206 @@
+package resourcemap
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
+	"github.com/Tandemn-Labs/cluster-operator/internal/inference"
+	rm "github.com/Tandemn-Labs/tdcp/resource-map/bindings/go/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/types"
+	podresources "k8s.io/component-helpers/resource"
+)
+
+const externalID = "external"
+
+func capacity(
+	profile plannerv1alpha1.ClusterProfileSpec, nodes []corev1.Node, pods []corev1.Pod,
+	plan *plannerv1alpha1.ClusterPlan, allocations map[types.UID]*rm.PodAllocation,
+) (*rm.CapacityPool, error) {
+	podsByNode := make(map[string][]*corev1.Pod)
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Spec.NodeName != "" && !inference.PodIsTerminal(pod) {
+			podsByNode[pod.Spec.NodeName] = append(podsByNode[pod.Spec.NodeName], pod)
+		}
+	}
+	pool := &rm.CapacityPool{Id: DefaultPoolID}
+	nodeTypes := make(map[string]*rm.NodeType)
+	for i := range nodes {
+		node := &nodes[i]
+		bound := podsByNode[node.Name]
+		if !nodeHealthy(node) || sharedGPU(node) {
+			continue
+		}
+		hasManaged := false
+		for _, pod := range bound {
+			hasManaged = hasManaged || managedPod(pod, plan)
+		}
+		if node.Spec.Unschedulable && !hasManaged {
+			continue
+		}
+		count, err := wholeGPUs(node.Status.Allocatable[inference.GPUResource])
+		if err != nil {
+			continue
+		}
+		if count == 0 {
+			continue
+		}
+		instance := node.Labels[inference.InstanceTypeLabel]
+		model := acceleratorModel(profile, node)
+		if instance == "" || model == "" {
+			return nil, fmt.Errorf("node %s is missing instance type or accelerator model labels", node.Name)
+		}
+		interconnect := ""
+		if profile.Cluster.Provider == "gcp" {
+			interconnect = gcpInterconnect(instance)
+		}
+		if override, exists := profile.IntraNodeInterconnectOverrides[instance]; exists {
+			interconnect = override
+		}
+		nodeType := nodeTypes[instance]
+		if nodeType == nil {
+			nodeType = &rm.NodeType{
+				Id: instance, InstanceType: instance, AcceleratorModel: model, AcceleratorsPerNode: count,
+				AvailabilityModel:     rm.AvailabilityModel_AVAILABILITY_MODEL_RESERVED,
+				IntraNodeInterconnect: interconnect,
+			}
+			nodeTypes[instance] = nodeType
+			pool.NodeTypes = append(pool.NodeTypes, nodeType)
+		} else if nodeType.AcceleratorModel != model || nodeType.AcceleratorsPerNode != count {
+			return nil, fmt.Errorf("instance type %q has heterogeneous GPU configurations; node-type-id currently equals instance type", instance)
+		}
+		nodeType.TotalCount++
+		occupancy := &rm.NodeOccupancy{}
+		var allocated uint64
+		for _, pod := range bound {
+			count, err := podGPUs(pod)
+			if err != nil {
+				return nil, err
+			}
+			allocation := allocations[pod.UID]
+			if allocation == nil {
+				if managedPod(pod, plan) && count == 0 {
+					continue
+				}
+				allocation = externalAllocation(count)
+			}
+			occupancy.Allocations = append(occupancy.Allocations, allocation)
+			allocated += uint64(allocation.AcceleratorCount)
+		}
+		if node.Spec.Unschedulable && allocated < uint64(nodeType.AcceleratorsPerNode) {
+			// Block spare GPUs without double-counting real external allocations.
+			occupancy.Allocations = append(occupancy.Allocations,
+				externalAllocation(uint32(uint64(nodeType.AcceleratorsPerNode)-allocated)))
+		}
+		if len(occupancy.Allocations) > 0 {
+			nodeType.InUse = append(nodeType.InUse, occupancy)
+		}
+	}
+	return pool, nil
+}
+
+func nodeHealthy(node *corev1.Node) bool {
+	if !node.DeletionTimestamp.IsZero() {
+		return false
+	}
+	ready := false
+	for _, condition := range node.Status.Conditions {
+		switch condition.Type {
+		case corev1.NodeReady:
+			ready = condition.Status == corev1.ConditionTrue
+		case corev1.NodeMemoryPressure, corev1.NodeDiskPressure, corev1.NodePIDPressure, corev1.NodeNetworkUnavailable:
+			if condition.Status == corev1.ConditionTrue {
+				return false
+			}
+		}
+	}
+	return ready
+}
+
+func sharedGPU(node *corev1.Node) bool {
+	product := node.Labels["nvidia.com/gpu.product"]
+	if strings.Contains(product, "-MIG-") || strings.Contains(product, "-SHARED") {
+		return true
+	}
+	switch node.Labels[inference.InstanceTypeLabel] {
+	case "g4-standard-6", "g4-standard-12", "g4-standard-24":
+		return true
+	}
+	for _, key := range []string{"nvidia.com/gpu.sharing-strategy", "cloud.google.com/gke-gpu-sharing-strategy"} {
+		if value := node.Labels[key]; value != "" && value != "none" {
+			return true
+		}
+	}
+	if replicas := node.Labels["nvidia.com/gpu.replicas"]; replicas != "" && replicas != "1" {
+		return true
+	}
+	if config := node.Labels["nvidia.com/mig.config"]; config != "" && config != "all-disabled" {
+		return true
+	}
+	if node.Labels["cloud.google.com/gke-gpu-partition-size"] != "" {
+		return true
+	}
+	for name, quantity := range node.Status.Allocatable {
+		if strings.HasPrefix(string(name), "nvidia.com/mig-") && quantity.Sign() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func acceleratorModel(profile plannerv1alpha1.ClusterProfileSpec, node *corev1.Node) string {
+	if profile.Cluster.Provider == "gcp" {
+		key := "cloud.google.com/gke-accelerator"
+		if profile.GCP != nil && profile.GCP.AcceleratorModelLabel != "" {
+			key = profile.GCP.AcceleratorModelLabel
+		}
+		if model := node.Labels[key]; model != "" {
+			return model
+		}
+	}
+	key := profile.NodeDiscovery.AcceleratorModelLabel
+	if key == "" {
+		key = "nvidia.com/gpu.product"
+	}
+	return node.Labels[key]
+}
+
+func wholeGPUs(quantity resource.Quantity) (uint32, error) {
+	count, exact := quantity.AsInt64()
+	if !exact || count < 0 || count > math.MaxUint32 {
+		return 0, fmt.Errorf("GPU quantity %q is not a supported whole-GPU count", quantity.String())
+	}
+	return uint32(count), nil
+}
+
+func podGPUs(pod *corev1.Pod) (uint32, error) {
+	requests := podresources.PodRequests(pod, podresources.PodResourcesOptions{})
+	count, err := wholeGPUs(requests[inference.GPUResource])
+	if err != nil {
+		return 0, fmt.Errorf("pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	return count, nil
+}
+
+func externalAllocation(count uint32) *rm.PodAllocation {
+	return &rm.PodAllocation{JobId: externalID, RankId: externalID, ChainId: externalID, AcceleratorCount: count}
+}
+
+// GCP's documented GPU interconnects: cloud.google.com/compute/docs/accelerator-optimized-machines.
+func gcpInterconnect(instance string) string {
+	switch {
+	case strings.HasPrefix(instance, "a2-"), strings.HasPrefix(instance, "a3-"),
+		strings.HasPrefix(instance, "a4-"), strings.HasPrefix(instance, "a4x-"), strings.HasPrefix(instance, "a5x-"):
+		return "nvlink"
+	case strings.HasPrefix(instance, "g2-"):
+		return "pcie-gen4"
+	case strings.HasPrefix(instance, "g4-"):
+		return "pcie-gen5"
+	default:
+		return ""
+	}
+}

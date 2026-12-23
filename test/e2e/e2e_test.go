@@ -30,6 +30,7 @@ import (
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +40,9 @@ import (
 
 // namespace where the project is deployed in
 const namespace = "cluster-operator-system"
+
+// The reconciliation tests run without a live resource-map service.
+const testResourceMapEndpoint = "127.0.0.1:1"
 
 // serviceAccountName created for the project
 const serviceAccountName = "cluster-operator-controller-manager"
@@ -84,7 +88,8 @@ var _ = Describe("Manager", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		By("deploying the controller-manager")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
+		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage),
+			"RESOURCE_MAP_ENDPOINT="+testResourceMapEndpoint)
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
 	})
@@ -179,14 +184,14 @@ var _ = Describe("Manager", Ordered, func() {
 				controllerPodName = podNames[0]
 				g.Expect(controllerPodName).To(ContainSubstring("controller-manager"))
 
-				By("validating the pod's status")
-				cmd = exec.Command("kubectl", "get",
-					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
-					"-n", namespace,
-				)
+				By("validating the pod's status and resource-map endpoint")
+				cmd = exec.Command("kubectl", "get", "pod", controllerPodName, "-o", "json", "-n", namespace)
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Running"), "Incorrect controller-manager pod status")
+				var pod corev1.Pod
+				g.Expect(json.Unmarshal([]byte(output), &pod)).To(Succeed())
+				g.Expect(pod.Status.Phase).To(Equal(corev1.PodRunning))
+				g.Expect(pod.Spec.Containers[0].Args).To(ContainElement("--resource-map-endpoint=" + testResourceMapEndpoint))
 			}
 			Eventually(verifyControllerUp).Should(Succeed())
 		})

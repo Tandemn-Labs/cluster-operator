@@ -177,6 +177,31 @@ type RankResolution struct {
 	// Profile is a snapshot, including for pre-installed defaults that may later be upgraded.
 	// +required
 	Profile InferenceProfileSpec `json:"profile"`
+
+	// Retained for reporting while removed ranks drain.
+	// +kubebuilder:validation:Enum=online;batch
+	// +required
+	WorkloadType string `json:"workload-type"`
+
+	// Ordered accelerator-bearing pods in one chain, not replica counts.
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=1024
+	// +required
+	PodRequirements []PodRequirement `json:"pod-requirements"`
+}
+
+// PodRequirement is the frozen placement and GPU footprint of one logical pod.
+type PodRequirement struct {
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	PoolID string `json:"pool-id"`
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	NodeTypeID string `json:"node-type-id"`
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	AcceleratorCount uint32 `json:"accelerator-count"`
 }
 
 // RankResourceReference identifies one directly managed downstream resource.

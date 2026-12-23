@@ -109,6 +109,23 @@ func TestDynamoTopology(t *testing.T) {
 				t.Fatal("expected frontend, planner and worker components")
 			}
 			worker := dgd.GetComponentByName(workerComponent)
+			requirements, err := (Dynamo{}).PodRequirements(rank)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPods := 1
+			if !tc.sameNode {
+				wantPods = int(rank.Parallelism.PP)
+			}
+			if len(requirements) != wantPods {
+				t.Fatal("pod requirements must match the rendered chain topology")
+			}
+			for _, requirement := range requirements {
+				if requirement.AcceleratorCount != uint32(tc.gpus) ||
+					requirement.PoolID != rank.PoolID || requirement.NodeTypeID != rank.NodeTypeID {
+					t.Fatalf("requirements must match the source and rendering: %v", requirements)
+				}
+			}
 			if *worker.Replicas != tc.minChains || worker.ScalingAdapter == nil {
 				t.Fatal("worker replicas must start at min-chains with Dynamo's scaling adapter enabled")
 			}

@@ -1,5 +1,12 @@
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
+export IMG RESOURCE_MAP_ENDPOINT
+ifneq ($(filter run deploy build-installer,$(MAKECMDGOALS)),)
+ifeq ($(strip $(RESOURCE_MAP_ENDPOINT)),)
+$(error RESOURCE_MAP_ENDPOINT is required; set it to host:port)
+endif
+endif
+
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -113,8 +120,8 @@ build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager cmd/main.go
 
 .PHONY: run
-run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+run: manifests generate fmt vet ## Run a controller from your host with RESOURCE_MAP_ENDPOINT=host:port.
+	go run ./cmd/main.go --resource-map-endpoint="$$RESOURCE_MAP_ENDPOINT"
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
@@ -147,10 +154,9 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 	rm Dockerfile.cross
 
 .PHONY: build-installer
-build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
+build-installer: manifests generate kustomize ## Generate install YAML for RESOURCE_MAP_ENDPOINT=host:port.
 	mkdir -p dist
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/install > dist/install.yaml
+	bash hack/render-installer.sh "$(KUSTOMIZE)" --output dist/install.yaml
 
 ##@ Deployment
 
@@ -162,7 +168,7 @@ endif
 install: manifests kustomize ## Install CRDs and default profiles into the K8s cluster specified in ~/.kube/config.
 	@out="$$( "$(KUSTOMIZE)" build config/crd 2>/dev/null || true )"; \
 	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" apply -f -; else echo "No CRDs to install; skipping."; fi
-	"$(KUBECTL)" wait --for=condition=Established --timeout=60s crd/clusterplans.planner.tandemn.com crd/inferenceprofiles.planner.tandemn.com
+	"$(KUBECTL)" wait --for=condition=Established --timeout=60s crd/clusterplans.planner.tandemn.com crd/inferenceprofiles.planner.tandemn.com crd/clusterprofiles.planner.tandemn.com
 	"$(KUSTOMIZE)" build config/profiles | "$(KUBECTL)" apply -f -
 
 .PHONY: uninstall
@@ -171,9 +177,8 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" delete --ignore-not-found=$(ignore-not-found) -f -; else echo "No CRDs to delete; skipping."; fi
 
 .PHONY: deploy
-deploy: install ## Deploy controller and default profiles to the K8s cluster specified in ~/.kube/config.
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/install | "$(KUBECTL)" apply -f -
+deploy: install ## Deploy controller and default profiles with RESOURCE_MAP_ENDPOINT=host:port.
+	bash hack/render-installer.sh "$(KUSTOMIZE)" | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
