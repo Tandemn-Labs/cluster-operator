@@ -1,7 +1,6 @@
 package resourcemap
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,13 +9,9 @@ import (
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
 	"github.com/Tandemn-Labs/cluster-operator/internal/inference"
 	rm "github.com/Tandemn-Labs/tdcp/resource-map/bindings/go/v1alpha1"
-	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type rankKey struct{ jobID, rankID string }
@@ -28,26 +23,37 @@ type observedRank struct {
 	chains   map[string]map[uint32]*corev1.Pod
 }
 
+// Loop through both ClusterPlan status and spec to create the `observedRank` object for each rank
+// If in status, use the resolved information
+// If in spec, find the adapter and use that to derive PodRequirement
 func sourceRanks(plan *plannerv1alpha1.ClusterPlan) map[rankKey]*observedRank {
-	ranks := make(map[rankKey]*observedRank)
+	if plan == nil {
+		return nil
+	}
+
+	// Loop through all ranks in ClusterPlan.Status
+	ranks := make(map[rankKey]*observedRank, len(plan.Spec.Ranks))
+	unresolved := make(map[rankKey]*plannerv1alpha1.RankStatus) // Ranks where execution profile is not resolved yet
 	for i := range plan.Status.Ranks {
-		status := &plan.Status.Ranks[i]
-		if status.Resolution == nil {
+		rankStatus := &plan.Status.Ranks[i]
+		key := rankKey{rankStatus.JobID, rankStatus.RankID}
+		if rankStatus.Resolution == nil {
+			unresolved[key] = rankStatus
 			continue
 		}
-		resolution := status.Resolution
-		rank := &observedRank{
-			state:    &rm.RankState{RankId: status.RankID, Runtime: runtimeConfig(resolution.Profile)},
-			workload: resolution.WorkloadType, status: status,
+		resolution := rankStatus.Resolution
+		ranks[key] = &observedRank{
+			state: &rm.RankState{
+				RankId: rankStatus.RankID, Runtime: runtimeConfig(resolution.Profile),
+				PodRequirements: podRequirements(resolution.PodRequirements),
+			},
+			workload: resolution.WorkloadType, status: rankStatus,
 			chains: make(map[string]map[uint32]*corev1.Pod),
 		}
-		for _, requirement := range resolution.PodRequirements {
-			rank.state.PodRequirements = append(rank.state.PodRequirements, &rm.PodRequirement{
-				PoolId: requirement.PoolID, NodeTypeId: requirement.NodeTypeID, AcceleratorCount: requirement.AcceleratorCount,
-			})
-		}
-		ranks[rankKey{status.JobID, status.RankID}] = rank
 	}
+
+	// Loop through all ranks in ClusterPlan.Spec
+	// If a specific rank is `ranks` is not populated by prev
 	for _, spec := range plan.Spec.Ranks {
 		key := rankKey{spec.JobID, spec.RankID}
 		rank := ranks[key]
@@ -56,22 +62,15 @@ func sourceRanks(plan *plannerv1alpha1.ClusterPlan) map[rankKey]*observedRank {
 				state: &rm.RankState{RankId: spec.RankID, Runtime: &rm.RuntimeConfig{
 					Framework: spec.Executors.Framework, Engine: spec.Executors.Engine, EngineVersion: spec.Executors.EngineVersion,
 				}},
-				workload: spec.Type, chains: make(map[string]map[uint32]*corev1.Pod),
+				workload: spec.Type, status: unresolved[key], chains: make(map[string]map[uint32]*corev1.Pod),
 			}
 			adapter, err := inference.ForRank(spec)
-			if err == nil {
-				requirements, err := adapter.PodRequirements(spec)
-				if err != nil {
-					rank.state.Status = workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND, "InvalidRank", err.Error())
-				} else {
-					for _, requirement := range requirements {
-						rank.state.PodRequirements = append(rank.state.PodRequirements, &rm.PodRequirement{
-							PoolId: requirement.PoolID, NodeTypeId: requirement.NodeTypeID, AcceleratorCount: requirement.AcceleratorCount,
-						})
-					}
-				}
-			} else {
+			if err != nil {
 				rank.state.Status = workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND, "UnsupportedExecutor", err.Error())
+			} else if requirements, err := adapter.PodRequirements(spec); err != nil {
+				rank.state.Status = workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND, "InvalidRank", err.Error())
+			} else {
+				rank.state.PodRequirements = podRequirements(requirements)
 			}
 			ranks[key] = rank
 		}
@@ -82,52 +81,18 @@ func sourceRanks(plan *plannerv1alpha1.ClusterPlan) map[rankKey]*observedRank {
 	return ranks
 }
 
-func (c *Collector) jobs(ctx context.Context, plan *plannerv1alpha1.ClusterPlan, pods []corev1.Pod) (
-	[]*rm.JobState, map[types.UID]*rm.PodAllocation, error,
-) {
-	allocations := make(map[types.UID]*rm.PodAllocation)
-	if plan == nil {
-		return nil, allocations, nil
-	}
-	ranks := sourceRanks(plan)
-	for i := range pods {
-		pod := &pods[i]
-		if !managedPod(pod, plan) {
-			continue
-		}
-		count, err := podGPUs(pod)
-		if err != nil {
-			return nil, nil, err
-		}
-		if count == 0 {
-			continue
-		}
-		key := rankKey{pod.Annotations[inference.JobIDAnnotation], pod.Annotations[inference.RankAnnotation]}
-		rank := ranks[key]
-		if rank == nil || len(rank.state.PodRequirements) == 0 {
-			return nil, nil, fmt.Errorf("GPU pod %s/%s has no source rank requirements", pod.Namespace, pod.Name)
-		}
-		chainID, index, err := inference.DynamoPodIdentity(pod, len(rank.state.PodRequirements))
-		if err != nil {
-			return nil, nil, err
-		}
-		chain := rank.chains[chainID]
-		if chain == nil {
-			chain = make(map[uint32]*corev1.Pod)
-			rank.chains[chainID] = chain
-		}
-		previous := chain[index]
-		if previous == nil || (previous.DeletionTimestamp.IsZero() == pod.DeletionTimestamp.IsZero() &&
-			previous.CreationTimestamp.Before(&pod.CreationTimestamp)) ||
-			(pod.DeletionTimestamp.IsZero() && !previous.DeletionTimestamp.IsZero()) {
-			chain[index] = pod
-		}
-		if !inference.PodIsTerminal(pod) && pod.Spec.NodeName != "" {
-			allocations[pod.UID] = &rm.PodAllocation{
-				JobId: key.jobID, RankId: key.rankID, ChainId: chainID, PodIndex: index, AcceleratorCount: count,
-			}
+// Translates between ClusterPlan's PodRequirement and CRM's PodRequirement
+func podRequirements(source []plannerv1alpha1.PodRequirement) []*rm.PodRequirement {
+	output := make([]*rm.PodRequirement, len(source))
+	for i, pod := range source {
+		output[i] = &rm.PodRequirement{
+			PoolId: pod.PoolID, NodeTypeId: pod.NodeTypeID, AcceleratorCount: pod.AcceleratorCount,
 		}
 	}
+	return output
+}
+
+func buildJobs(ranks map[rankKey]*observedRank, readiness map[rankKey]metav1.Condition) ([]*rm.JobState, error) {
 	jobByID := make(map[string]*rm.JobState)
 	var jobs []*rm.JobState
 	for key, rank := range ranks {
@@ -144,9 +109,7 @@ func (c *Collector) jobs(ctx context.Context, plan *plannerv1alpha1.ClusterPlan,
 			rank.state.Chains = append(rank.state.Chains, chain)
 		}
 		slices.SortFunc(rank.state.Chains, func(a, b *rm.ChainState) int { return strings.Compare(a.ChainId, b.ChainId) })
-		if err := c.rankHealth(ctx, plan, rank); err != nil {
-			return nil, nil, err
-		}
+		rank.state.Status = rankHealth(rank, readiness[key])
 		job := jobByID[key.jobID]
 		kind := rm.WorkloadKind_WORKLOAD_KIND_ONLINE
 		if rank.workload == "batch" {
@@ -157,7 +120,7 @@ func (c *Collector) jobs(ctx context.Context, plan *plannerv1alpha1.ClusterPlan,
 			jobByID[key.jobID] = job
 			jobs = append(jobs, job)
 		} else if job.WorkloadKind != kind {
-			return nil, nil, fmt.Errorf("job %s mixes online and batch ranks", key.jobID)
+			return nil, fmt.Errorf("job %s mixes online and batch ranks", key.jobID)
 		}
 		job.Ranks = append(job.Ranks, rank.state)
 	}
@@ -170,7 +133,7 @@ func (c *Collector) jobs(ctx context.Context, plan *plannerv1alpha1.ClusterPlan,
 		job.Status = summarizeStatuses(statuses)
 	}
 	slices.SortFunc(jobs, func(a, b *rm.JobState) int { return strings.Compare(a.JobId, b.JobId) })
-	return jobs, allocations, nil
+	return jobs, nil
 }
 
 func runtimeConfig(profile plannerv1alpha1.InferenceProfileSpec) *rm.RuntimeConfig {
@@ -190,10 +153,7 @@ func runtimeConfig(profile plannerv1alpha1.InferenceProfileSpec) *rm.RuntimeConf
 	return result
 }
 
-func (c *Collector) rankHealth(ctx context.Context, plan *plannerv1alpha1.ClusterPlan, rank *observedRank) error {
-	if rank.state.Status != nil {
-		return nil
-	}
+func rankHealth(rank *observedRank, readiness metav1.Condition) *rm.WorkloadStatus {
 	statuses := make([]*rm.WorkloadStatus, 0, len(rank.state.Chains))
 	var running uint32
 	for _, chain := range rank.state.Chains {
@@ -202,43 +162,30 @@ func (c *Collector) rankHealth(ctx context.Context, plan *plannerv1alpha1.Cluste
 			running++
 		}
 	}
-	rank.state.Status = summarizeStatuses(statuses)
-	if running < rank.state.MinChains && rank.state.Status.Phase == rm.WorkloadPhase_WORKLOAD_PHASE_RUNNING {
-		rank.state.Status = workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND, "BelowMinimum", "Fewer chains are running than min-chains")
+	status := summarizeStatuses(statuses)
+	if running < rank.state.MinChains && status.Phase == rm.WorkloadPhase_WORKLOAD_PHASE_RUNNING {
+		status = workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND, "BelowMinimum", "Fewer chains are running than min-chains")
 	}
-	if rank.status == nil {
-		if rank.state.Status.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_FAILED {
-			rank.state.Status = workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND, "UnresolvedRank", "Rank execution has not been resolved")
-		}
-		return nil
-	}
-	if condition := meta.FindStatusCondition(rank.status.Conditions, plannerv1alpha1.ConditionApplied); condition != nil && condition.Status == metav1.ConditionFalse {
-		phase := rank.state.Status.Phase
-		if phase == rm.WorkloadPhase_WORKLOAD_PHASE_RUNNING {
-			phase = rm.WorkloadPhase_WORKLOAD_PHASE_STARTING
-		}
-		rank.state.Status = workloadStatus(phase, condition.Reason, condition.Message)
-	}
-	for _, reference := range rank.status.Resources {
-		if reference.Kind != "DynamoGraphDeployment" {
-			continue
-		}
-		dgd := &dynamov1beta1.DynamoGraphDeployment{}
-		if err := c.Reader.Get(ctx, client.ObjectKey{Namespace: reference.Namespace, Name: reference.Name}, dgd); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
+	if rank.status != nil {
+		condition := meta.FindStatusCondition(rank.status.Conditions, plannerv1alpha1.ConditionApplied)
+		if condition != nil && condition.Status == metav1.ConditionFalse {
+			phase := status.Phase
+			if phase == rm.WorkloadPhase_WORKLOAD_PHASE_RUNNING {
+				phase = rm.WorkloadPhase_WORKLOAD_PHASE_STARTING
 			}
-			return fmt.Errorf("read DGD %s/%s: %w", reference.Namespace, reference.Name, err)
-		}
-		if !metav1.IsControlledBy(dgd, plan) {
-			return fmt.Errorf("DGD %s/%s is not owned by the source ClusterPlan", dgd.Namespace, dgd.Name)
-		}
-		readiness := (inference.Dynamo{}).Readiness([]inference.Resource{{Key: reference.Key, Object: dgd}})
-		if readiness.Status != metav1.ConditionTrue && rank.state.Status.Phase == rm.WorkloadPhase_WORKLOAD_PHASE_RUNNING {
-			rank.state.Status = workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_STARTING, readiness.Reason, readiness.Message)
+			return workloadStatus(phase, condition.Reason, condition.Message)
 		}
 	}
-	return nil
+	if rank.state.Status != nil {
+		return rank.state.Status
+	}
+	if (rank.status == nil || rank.status.Resolution == nil) && status.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_FAILED {
+		return workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND, "UnresolvedRank", "Rank execution has not been resolved")
+	}
+	if readiness.Status != "" && readiness.Status != metav1.ConditionTrue && status.Phase == rm.WorkloadPhase_WORKLOAD_PHASE_RUNNING {
+		return workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_STARTING, readiness.Reason, readiness.Message)
+	}
+	return status
 }
 
 func podStatus(pod *corev1.Pod) *rm.WorkloadStatus {
@@ -252,9 +199,6 @@ func podStatus(pod *corev1.Pod) *rm.WorkloadStatus {
 	}
 	if pod.Status.Phase == corev1.PodFailed {
 		return workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_FAILED, pod.Status.Reason, pod.Status.Message)
-	}
-	if !pod.DeletionTimestamp.IsZero() {
-		return workloadStatus(rm.WorkloadPhase_WORKLOAD_PHASE_STARTING, "Draining", "Pod is terminating")
 	}
 	for _, status := range append(slices.Clone(pod.Status.InitContainerStatuses), pod.Status.ContainerStatuses...) {
 		if status.State.Waiting != nil {

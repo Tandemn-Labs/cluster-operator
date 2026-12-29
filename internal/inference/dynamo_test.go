@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
+	"github.com/Tandemn-Labs/cluster-operator/internal/kube"
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -137,12 +138,12 @@ func TestDynamoTopology(t *testing.T) {
 			}
 			container := worker.PodTemplate.Spec.Containers[0]
 			for _, resources := range []corev1.ResourceList{container.Resources.Requests, container.Resources.Limits} {
-				gpus := resources[GPUResource]
+				gpus := resources[kube.NVIDIAGPUResource]
 				if gpus.Value() != tc.gpus {
 					t.Fatalf("got %s GPUs per pod, want %d", gpus.String(), tc.gpus)
 				}
 			}
-			if worker.PodTemplate.Spec.NodeSelector[InstanceTypeLabel] != rank.NodeTypeID ||
+			if worker.PodTemplate.Spec.NodeSelector[corev1.LabelInstanceTypeStable] != rank.NodeTypeID ||
 				worker.PodTemplate.Spec.NodeSelector["zone"] != "test-zone" {
 				t.Fatal("worker placement must combine the plan's instance type with profile constraints")
 			}
@@ -151,7 +152,7 @@ func TestDynamoTopology(t *testing.T) {
 				t.Fatal("workload identity must propagate to Pods")
 			}
 			frontend := dgd.GetComponentByName("frontend")
-			frontendGPUs := frontend.PodTemplate.Spec.Containers[0].Resources.Limits[GPUResource]
+			frontendGPUs := frontend.PodTemplate.Spec.Containers[0].Resources.Limits[kube.NVIDIAGPUResource]
 			if *frontend.Replicas != 1 || frontendGPUs.Value() != 0 {
 				t.Fatal("frontend must remain one CPU-only replica")
 			}
@@ -177,7 +178,7 @@ func TestDynamoPlanner(t *testing.T) {
 	}
 	planner := object[0].Object.(*dynamov1beta1.DynamoGraphDeployment).GetComponentByName(plannerComponent)
 	container := planner.PodTemplate.Spec.Containers[0]
-	gpus := container.Resources.Limits[GPUResource]
+	gpus := container.Resources.Limits[kube.NVIDIAGPUResource]
 	if planner.ComponentType != dynamov1beta1.ComponentTypePlanner || *planner.Replicas != 1 || gpus.Value() != 0 {
 		t.Fatal("planner must be one CPU-only planner component")
 	}
@@ -273,8 +274,8 @@ func TestDynamoChainBounds(t *testing.T) {
 			if layout.gpuLimit != "" {
 				worker.Multinode = &dynamov1beta1.MultinodeSpec{NodeCount: 3}
 				container := &worker.PodTemplate.Spec.Containers[0]
-				container.Resources.Requests[GPUResource] = resource.MustParse(layout.gpuLimit)
-				container.Resources.Limits[GPUResource] = resource.MustParse(layout.gpuLimit)
+				container.Resources.Requests[kube.NVIDIAGPUResource] = resource.MustParse(layout.gpuLimit)
+				container.Resources.Limits[kube.NVIDIAGPUResource] = resource.MustParse(layout.gpuLimit)
 				workerRank := rank
 				workerRank.Parallelism.TP, workerRank.Parallelism.PP = 1, 3
 				container.Args, err = workerArgs(workerRank)
@@ -512,10 +513,10 @@ func TestDynamoRejectsConflictingConfiguration(t *testing.T) {
 			p.Dynamo.Planner.PodMetadata.Annotations = map[string]string{deploymentStrategyAnnotation: "RollingUpdate"}
 		}},
 		{"GPU override", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
-			p.Dynamo.Worker.Resources.Requests[GPUResource] = resource.MustParse("1")
+			p.Dynamo.Worker.Resources.Requests[kube.NVIDIAGPUResource] = resource.MustParse("1")
 		}},
 		{"instance override", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
-			p.Dynamo.Worker.NodeSelector[InstanceTypeLabel] = "other-instance"
+			p.Dynamo.Worker.NodeSelector[corev1.LabelInstanceTypeStable] = "other-instance"
 		}},
 		{"wrong engine version", func(_ *plannerv1alpha1.RankSpec, p *plannerv1alpha1.InferenceProfileSpec) {
 			p.EngineVersion = "0.34"

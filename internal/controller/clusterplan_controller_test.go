@@ -23,6 +23,7 @@ import (
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
 	"github.com/Tandemn-Labs/cluster-operator/internal/inference"
+	"github.com/Tandemn-Labs/cluster-operator/internal/kube"
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -91,7 +92,7 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 			Expect(dgd.GetComponentByName("worker").ScalingAdapter).NotTo(BeNil())
 			Expect(plannerConfig(dgd)["min_endpoint"]).To(Equal(float64(1)))
 			Expect(plannerConfig(dgd)["max_gpu_budget"]).To(Equal(float64(20)))
-			Expect(dgd.GetComponentByName("worker").PodTemplate.Spec.NodeSelector[inference.InstanceTypeLabel]).
+			Expect(dgd.GetComponentByName("worker").PodTemplate.Spec.NodeSelector[corev1.LabelInstanceTypeStable]).
 				To(Equal("gpu-instance"))
 			dgd.Status.State = dynamov1beta1.DGDStateSuccessful
 			dgd.Status.Conditions = []metav1.Condition{{
@@ -185,12 +186,12 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		drifted := autoscaled.DeepCopy()
 		worker := drifted.GetComponentByName("worker")
 		worker.Multinode = &dynamov1beta1.MultinodeSpec{NodeCount: 3}
-		worker.PodTemplate.Spec.NodeSelector[inference.InstanceTypeLabel] = "wrong-instance"
+		worker.PodTemplate.Spec.NodeSelector[corev1.LabelInstanceTypeStable] = "wrong-instance"
 		main := &worker.PodTemplate.Spec.Containers[0]
 		main.Image = "example.com/wrong:1.7.0"
 		main.Args = []string{"--model", "wrong/model"}
-		main.Resources.Requests[inference.GPUResource] = resource.MustParse("1")
-		main.Resources.Limits[inference.GPUResource] = resource.MustParse("1")
+		main.Resources.Requests[kube.NVIDIAGPUResource] = resource.MustParse("1")
+		main.Resources.Limits[kube.NVIDIAGPUResource] = resource.MustParse("1")
 		main.Env = nil
 		drifted.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Args[1] = "{"
 		drifted.Labels["team"] = "wrong"

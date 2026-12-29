@@ -22,7 +22,7 @@ const ReportInterval = time.Minute
 // Reporter submits fresh complete snapshots; failures leave reconciliation running.
 type Reporter struct {
 	Client    client.Client
-	Reader    client.Reader
+	APIReader client.Reader
 	Cache     cache.Cache
 	Submitter rm.ResourceMapServiceClient
 }
@@ -57,15 +57,15 @@ func (r *Reporter) Start(ctx context.Context) error {
 func (r *Reporter) Report(ctx context.Context) error {
 	profile := &plannerv1alpha1.ClusterProfile{}
 	key := client.ObjectKey{Name: plannerv1alpha1.ClusterProfileName}
-	if err := r.Reader.Get(ctx, key, profile); err != nil {
+	if err := r.APIReader.Get(ctx, key, profile); err != nil {
 		return fmt.Errorf("read ClusterProfile/default: %w", err)
 	}
 	if !profile.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("ClusterProfile/default is terminating; preserve its counter before replacement")
 	}
 
-	// Collector.Collect() is the real CRM producing function here
-	snapshot, reportErr := (&Collector{Reader: r.Reader}).Collect(ctx, profile)
+	// Main snapshot collection happens here!
+	snapshot, reportErr := (&Collector{Cache: r.Cache, APIReader: r.APIReader}).Collect(ctx, profile)
 	if reportErr == nil {
 		snapshot.LogicalCounter, reportErr = r.reserveCounter(ctx, profile, snapshot.CurrentTick)
 	}
@@ -86,7 +86,7 @@ func (r *Reporter) reserveCounter(ctx context.Context, observed *plannerv1alpha1
 	var counter uint64
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		current := &plannerv1alpha1.ClusterProfile{}
-		if err := r.Reader.Get(ctx, client.ObjectKeyFromObject(observed), current); err != nil {
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(observed), current); err != nil {
 			return err
 		}
 		if current.UID != observed.UID || !current.DeletionTimestamp.IsZero() {
@@ -113,7 +113,7 @@ func (r *Reporter) reserveCounter(ctx context.Context, observed *plannerv1alpha1
 func (r *Reporter) recordOutcome(ctx context.Context, observed *plannerv1alpha1.ClusterProfile, reportErr error) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		current := &plannerv1alpha1.ClusterProfile{}
-		if err := r.Reader.Get(ctx, client.ObjectKeyFromObject(observed), current); err != nil {
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(observed), current); err != nil {
 			return err
 		}
 		if current.UID != observed.UID {

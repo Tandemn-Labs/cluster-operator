@@ -5,7 +5,6 @@ import (
 	"net"
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
-	"github.com/Tandemn-Labs/cluster-operator/internal/inference"
 	"github.com/Tandemn-Labs/cluster-operator/internal/resourcemap"
 	rm "github.com/Tandemn-Labs/tdcp/resource-map/bindings/go/v1alpha1"
 	. "github.com/onsi/ginkgo/v2"
@@ -23,7 +22,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -111,6 +109,7 @@ var _ = Describe("ClusterProfile and CRM reporting", func() {
 	)
 
 	It("collects with generated operator RBAC and persists the counter before gRPC submission", func() {
+		const gpuKey = "nvidia.com/gpu"
 		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
 		plan := &plannerv1alpha1.ClusterPlan{
 			Name: crmTestName,
@@ -121,20 +120,20 @@ var _ = Describe("ClusterProfile and CRM reporting", func() {
 		Expect(k8sClient.Create(ctx, plan)).To(Succeed())
 		DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, plan))).To(Succeed()) })
 		node := &corev1.Node{Name: "crm-test-node", Labels: map[string]string{
-			crmTestName: "true", "node.kubernetes.io/instance-type": "g2-standard-96",
+			crmTestName: "true", corev1.LabelInstanceTypeStable: "g2-standard-96",
 			"cloud.google.com/gke-accelerator": "nvidia-l4",
 		}}
 		Expect(k8sClient.Create(ctx, node)).To(Succeed())
 		DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, node))).To(Succeed()) })
-		node.Status.Allocatable = corev1.ResourceList{inference.GPUResource: resource.MustParse("8")}
+		node.Status.Allocatable = corev1.ResourceList{gpuKey: resource.MustParse("8")}
 		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
 		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 		pod := &corev1.Pod{Name: "crm-external", Namespace: testNamespace,
 			Spec: corev1.PodSpec{NodeName: node.Name, Containers: []corev1.Container{{
 				Name: "main", Image: "example.com/worker:test",
 				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{inference.GPUResource: resource.MustParse("2")},
-					Limits:   corev1.ResourceList{inference.GPUResource: resource.MustParse("2")},
+					Requests: corev1.ResourceList{gpuKey: resource.MustParse("2")},
+					Limits:   corev1.ResourceList{gpuKey: resource.MustParse("2")},
 				},
 			}}},
 		}
@@ -142,6 +141,13 @@ var _ = Describe("ClusterProfile and CRM reporting", func() {
 		DeferCleanup(func() {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)))).To(Succeed())
 		})
+		Eventually(func(g Gomega) {
+			cachedNode := &corev1.Node{}
+			g.Expect(manager.GetCache().Get(ctx, client.ObjectKeyFromObject(node), cachedNode)).To(Succeed())
+			g.Expect(cachedNode.Status.Conditions).NotTo(BeEmpty())
+			g.Expect(manager.GetCache().Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})).To(Succeed())
+			g.Expect(manager.GetCache().Get(ctx, client.ObjectKeyFromObject(plan), &plannerv1alpha1.ClusterPlan{})).To(Succeed())
+		}).Should(Succeed())
 
 		listener := bufconn.Listen(1024 * 1024)
 		service := &snapshotService{submitted: make(chan *rm.ClusterResourceMap, 1), reader: k8sClient}
@@ -161,15 +167,9 @@ var _ = Describe("ClusterProfile and CRM reporting", func() {
 		)
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() { Expect(connection.Close()).To(Succeed()) })
-		operatorConfig := rest.CopyConfig(cfg)
-		operatorConfig.Impersonate = rest.ImpersonationConfig{
-			UserName: "system:serviceaccount:default:controller-test",
-			Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:default", "system:authenticated"},
-		}
-		operatorClient, err := client.New(operatorConfig, client.Options{Scheme: k8sClient.Scheme()})
-		Expect(err).NotTo(HaveOccurred())
 		reporter := &resourcemap.Reporter{
-			Client: operatorClient, Reader: operatorClient, Submitter: rm.NewResourceMapServiceClient(connection),
+			Client: manager.GetClient(), APIReader: manager.GetAPIReader(), Cache: manager.GetCache(),
+			Submitter: rm.NewResourceMapServiceClient(connection),
 		}
 		Expect(reporter.Report(ctx)).To(Succeed())
 		snapshot := <-service.submitted

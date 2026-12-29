@@ -13,6 +13,7 @@ import (
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
 	"github.com/Tandemn-Labs/cluster-operator/internal/inference"
+	"github.com/Tandemn-Labs/cluster-operator/internal/kube"
 	rm "github.com/Tandemn-Labs/tdcp/resource-map/bindings/go/v1alpha1"
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -88,21 +89,22 @@ func newFixture(t *testing.T, sameNode bool) fixture {
 			},
 		}}},
 	}
-	kube := fake.NewClientBuilder().WithScheme(scheme).
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, gpuRequestIndex, gpuPodKeys).
 		WithStatusSubresource(profile, plan, &dynamov1beta1.DynamoGraphDeployment{}).
 		WithObjects(profile, plan).Build()
-	return fixture{profile: profile, plan: plan, client: kube}
+	return fixture{profile: profile, plan: plan, client: fakeClient}
 }
 
 func gpuNode(name string) *corev1.Node {
 	return &corev1.Node{
 		Name: name,
 		Labels: map[string]string{
-			"visible": "true", inference.InstanceTypeLabel: testInstance,
+			"visible": "true", corev1.LabelInstanceTypeStable: testInstance,
 			"cloud.google.com/gke-accelerator": "nvidia-rtx-pro-6000",
 		},
 		Status: corev1.NodeStatus{
-			Allocatable: corev1.ResourceList{inference.GPUResource: resource.MustParse("8")},
+			Allocatable: corev1.ResourceList{kube.NVIDIAGPUResource: resource.MustParse("8")},
 			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
 		},
 	}
@@ -115,7 +117,7 @@ func gpuPod(name, node string, count int) *corev1.Pod {
 		Spec: corev1.PodSpec{
 			NodeName: node,
 			Containers: []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{inference.GPUResource: resource.MustParse(fmt.Sprint(count))},
+				Requests: corev1.ResourceList{kube.NVIDIAGPUResource: resource.MustParse(fmt.Sprint(count))},
 			}}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning,
@@ -140,10 +142,10 @@ func lwsPod(name, node, group string, index int, f fixture) *corev1.Pod {
 	return pod
 }
 
-func createObjects(t *testing.T, kube client.Client, objects ...client.Object) {
+func createObjects(t *testing.T, c client.Client, objects ...client.Object) {
 	t.Helper()
 	for _, object := range objects {
-		if err := kube.Create(t.Context(), object); err != nil {
+		if err := c.Create(t.Context(), object); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -151,7 +153,7 @@ func createObjects(t *testing.T, kube client.Client, objects ...client.Object) {
 
 func collect(t *testing.T, f fixture) *rm.ClusterResourceMap {
 	t.Helper()
-	snapshot, err := (&Collector{Reader: f.client}).Collect(t.Context(), f.profile)
+	snapshot, err := (&Collector{Cache: f.client, APIReader: f.client}).Collect(t.Context(), f.profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,36 +200,40 @@ func TestSourceRequirementsReserveWithoutSyntheticChains(t *testing.T) {
 
 func TestExistingPodsDriveChainsOccupancyAndReservations(t *testing.T) {
 	f := newFixture(t, false)
+	unbound := lwsPod("c2p0", "", "2", 0, f)
+	unbound.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{
+		Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: "Insufficient nvidia.com/gpu",
+	}}}
 	createObjects(t, f.client,
-		gpuNode("n0"), gpuNode("n1"),
+		gpuNode("n0"), gpuNode("n1"), gpuNode("idle"),
 		lwsPod("c0p0", "n0", "0", 0, f), lwsPod("c0p1", "n0", "0", 1, f),
-		lwsPod("c1p0", "n1", "1", 0, f), lwsPod("c2p0", "", "2", 0, f),
+		lwsPod("c1p0", "n1", "1", 0, f), unbound,
 		gpuPod("external-gpu", "n1", 2), gpuPod("external-cpu", "n1", 0),
+		gpuPod("monitor", "idle", 0), ownPod(gpuPod("planner", "idle", 0), f),
 	)
 	snapshot := collect(t, f)
 	rank := snapshot.Jobs[0].Ranks[0]
 	if len(rank.Chains) != 3 || len(rank.Chains[1].Pods) != 1 || len(rank.Chains[2].Pods) != 1 {
 		t.Fatalf("only existing Pods should appear: %v", rank.Chains)
 	}
+	pending := rank.Chains[2].Pods[0].Status
 	if rank.Chains[0].Status.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_RUNNING ||
 		rank.Chains[1].Status.Reason != "IncompleteChain" ||
-		rank.Chains[2].Pods[0].Status.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND {
+		pending.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND ||
+		pending.Reason != "Unschedulable" || pending.Message != "Insufficient nvidia.com/gpu" {
 		t.Fatalf("incorrect chain lifecycle: %v", rank.Chains)
 	}
 	nodeType := snapshot.CapacityPools[0].NodeTypes[0]
-	if len(nodeType.InUse) != 2 || nodeType.ReservedForAutoscaling[0].AdditionalChains != 2 {
+	if nodeType.TotalCount != 3 || len(nodeType.InUse) != 2 || nodeType.ReservedForAutoscaling[0].AdditionalChains != 2 {
 		t.Fatalf("incorrect allocation/reservation accounting: %v", nodeType)
 	}
-	var own, external, zero int
+	var own, external int
 	for _, occupancy := range nodeType.InUse {
 		for _, allocation := range occupancy.Allocations {
 			if allocation.JobId == externalID {
 				external++
-				if allocation.RankId != externalID || allocation.ChainId != externalID {
-					t.Fatal("external IDs must all be anonymous")
-				}
-				if allocation.AcceleratorCount == 0 {
-					zero++
+				if allocation.RankId != externalID || allocation.ChainId != externalID || allocation.AcceleratorCount != 2 {
+					t.Fatalf("unexpected external allocation: %v", allocation)
 				}
 			} else {
 				own++
@@ -237,8 +243,8 @@ func TestExistingPodsDriveChainsOccupancyAndReservations(t *testing.T) {
 			}
 		}
 	}
-	if own != 3 || external != 2 || zero != 1 {
-		t.Fatalf("allocation counts: own=%d external=%d cpu=%d", own, external, zero)
+	if own != 3 || external != 1 {
+		t.Fatalf("allocation counts: own=%d external=%d", own, external)
 	}
 }
 
@@ -248,11 +254,18 @@ func TestCordonExceptionBlocksOnlySpareCapacity(t *testing.T) {
 			f := newFixture(t, true)
 			node, empty := gpuNode("occupied"), gpuNode("empty")
 			node.Spec.Unschedulable, empty.Spec.Unschedulable = true, true
-			createObjects(t, f.client, node, empty, ownPod(gpuPod("worker", node.Name, ownGPUs), f))
+			createObjects(t, f.client, node, empty, ownPod(gpuPod("worker", node.Name, ownGPUs), f),
+				gpuPod("external-only", empty.Name, 2))
 			if ownGPUs == 4 {
 				createObjects(t, f.client, gpuPod("other", node.Name, 2))
 			}
 			snapshot := collect(t, f)
+			if ownGPUs == 0 {
+				if len(snapshot.CapacityPools[0].NodeTypes) != 0 {
+					t.Fatal("only Tandemn accelerator Pods can keep a cordoned node visible")
+				}
+				return
+			}
 			nodeType := snapshot.CapacityPools[0].NodeTypes[0]
 			if nodeType.TotalCount != 1 || len(nodeType.InUse) != 1 {
 				t.Fatalf("only the cordoned node with Tandemn workloads should be included: %v", nodeType)
@@ -283,15 +296,15 @@ func TestNodeEligibilityAndIgnoredTaints(t *testing.T) {
 	pressure.Status.Conditions = append(pressure.Status.Conditions,
 		corev1.NodeCondition{Type: corev1.NodeDiskPressure, Status: corev1.ConditionTrue})
 	cpu := gpuNode("cpu")
-	delete(cpu.Status.Allocatable, inference.GPUResource)
+	delete(cpu.Status.Allocatable, kube.NVIDIAGPUResource)
 	shared := gpuNode("shared")
 	shared.Labels["nvidia.com/gpu.replicas"] = "2"
 	mig := gpuNode("mig")
 	mig.Status.Allocatable["nvidia.com/mig-1g.10gb"] = resource.MustParse("7")
 	fractional := gpuNode("fractional")
-	fractional.Status.Allocatable[inference.GPUResource] = resource.MustParse("0.5")
+	fractional.Status.Allocatable[kube.NVIDIAGPUResource] = resource.MustParse("0.5")
 	vgpu := gpuNode("vgpu")
-	vgpu.Labels[inference.InstanceTypeLabel] = "g4-standard-6"
+	vgpu.Labels[corev1.LabelInstanceTypeStable] = "g4-standard-6"
 	singleMIG := gpuNode("single-mig")
 	singleMIG.Labels["nvidia.com/gpu.product"] = "NVIDIA-A100-SXM4-40GB-MIG-1g.5gb"
 	createObjects(t, f.client, tainted, hidden, notReady, pressure, cpu, shared, mig, fractional, vgpu, singleMIG,
@@ -320,19 +333,78 @@ func TestDiscoveryMetadataAndHeterogeneousTypeRejection(t *testing.T) {
 	other := node.DeepCopy()
 	other.Name = "n1"
 	other.ResourceVersion = ""
-	other.Status.Allocatable[inference.GPUResource] = resource.MustParse("4")
+	other.Status.Allocatable[kube.NVIDIAGPUResource] = resource.MustParse("4")
 	createObjects(t, f.client, other)
-	if _, err := (&Collector{Reader: f.client}).Collect(t.Context(), f.profile); err == nil {
+	if _, err := (&Collector{Cache: f.client, APIReader: f.client}).Collect(t.Context(), f.profile); err == nil {
 		t.Fatal("heterogeneous GPUs under one node-type ID must not be combined")
 	}
 }
 
-func TestAbsentTypeKeepsZeroCapacityReservations(t *testing.T) {
+func TestReservationsNeverCreateNodeTypes(t *testing.T) {
 	f := newFixture(t, false)
+	other := gpuNode("other")
+	other.Labels[corev1.LabelInstanceTypeStable] = "other-type"
+	createObjects(t, f.client, other)
 	snapshot := collect(t, f)
-	nodeType := snapshot.CapacityPools[0].NodeTypes[0]
-	if nodeType.TotalCount != 0 || nodeType.Id != testInstance || nodeType.ReservedForAutoscaling[0].AdditionalChains != 5 {
-		t.Fatalf("missing hosts should not erase reservations or invent capacity: %v", nodeType)
+	nodeTypes := snapshot.CapacityPools[0].NodeTypes
+	if len(nodeTypes) != 1 || nodeTypes[0].Id != "other-type" || len(nodeTypes[0].ReservedForAutoscaling) != 0 {
+		t.Fatalf("only discovered node types should appear: %v", nodeTypes)
+	}
+	if rank := snapshot.Jobs[0].Ranks[0]; rank.PodRequirements[0].NodeTypeId != testInstance || rank.MaxChains != 5 {
+		t.Fatalf("absent nodes should not hide rank requirements: %v", rank)
+	}
+}
+
+func TestUnresolvedRankPreservesReconciliationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		reason, message string
+		pp              int32
+	}{
+		{"ProfileResolutionFailed", "default profile is missing", 2},
+		{"BuildFailed", "chain exceeds the pod limit", 1025},
+	} {
+		f := newFixture(t, false)
+		f.plan.Spec.Ranks[0].Parallelism.PP = tc.pp
+		status := &f.plan.Status.Ranks[0]
+		status.Resolution = nil
+		status.Conditions = []metav1.Condition{{
+			Type: plannerv1alpha1.ConditionApplied, Status: metav1.ConditionFalse, ObservedGeneration: f.plan.Generation,
+			Reason: tc.reason, Message: tc.message,
+		}}
+		jobs, _, err := buildViews(f.profile.Spec, f.plan, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, got := range []*rm.WorkloadStatus{jobs[0].Status, jobs[0].Ranks[0].Status} {
+			if got.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND || got.Reason != tc.reason || got.Message != tc.message {
+				t.Fatalf("expected %s, got %v", tc.reason, got)
+			}
+		}
+	}
+}
+
+func TestDynamoReadinessGatesRunningRank(t *testing.T) {
+	f := newFixture(t, true)
+	ref := plannerv1alpha1.RankResourceReference{
+		Key: "graph", Kind: "DynamoGraphDeployment", Name: "graph", Namespace: "workloads",
+	}
+	f.plan.Status.Ranks[0].Resources = []plannerv1alpha1.RankResourceReference{ref}
+	if err := f.client.Status().Update(t.Context(), f.plan); err != nil {
+		t.Fatal(err)
+	}
+	owner := metav1.NewControllerRef(f.plan, plannerv1alpha1.SchemeGroupVersion.WithKind("ClusterPlan"))
+	dgd := &dynamov1beta1.DynamoGraphDeployment{
+		Name: ref.Name, Namespace: ref.Namespace, OwnerReferences: []metav1.OwnerReference{*owner},
+		Status: dynamov1beta1.DynamoGraphDeploymentStatus{Conditions: []metav1.Condition{{
+			Type: plannerv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: "Initializing", Message: "Waiting for frontend",
+		}}},
+	}
+	createObjects(t, f.client, dgd, ownPod(gpuPod("worker", "n0", 8), f))
+	job := collect(t, f).Jobs[0]
+	if job.Ranks[0].Chains[0].Status.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_RUNNING ||
+		job.Status.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_STARTING || job.Status.Reason != "Initializing" ||
+		job.Status.Message != "Waiting for frontend" {
+		t.Fatalf("Dynamo readiness should gate the rank without changing Pod status: %v", job)
 	}
 }
 
@@ -431,7 +503,7 @@ func TestDynamoCapabilitiesReflectEstablishedServedCRDs(t *testing.T) {
 			"undeclared": {unlisted},
 		}
 		components := []plannerv1alpha1.InstalledComponent{{Name: "first"}, {Name: "second"}}
-		got, err := (&Collector{Reader: f.client}).apiResources(t.Context(), components, catalog)
+		got, err := (&Collector{APIReader: f.client}).apiResources(t.Context(), components, catalog)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -440,7 +512,7 @@ func TestDynamoCapabilitiesReflectEstablishedServedCRDs(t *testing.T) {
 }
 
 func TestAPIResourcesReadFailure(t *testing.T) {
-	collector := &Collector{Reader: failedListReader{}}
+	collector := &Collector{APIReader: failedListReader{}}
 	if _, err := collector.apiResources(t.Context(), nil, componentAPIs); err != nil {
 		t.Fatalf("no declared components should skip the CRD read: %v", err)
 	}
@@ -481,41 +553,110 @@ func TestComponentAPICatalogMatchesClusterProfile(t *testing.T) {
 	}
 }
 
-func TestEffectiveGPURequestsIncludeRestartableInitContainers(t *testing.T) {
-	pod := gpuPod("worker", "n0", 2)
-	pod.Spec.InitContainers = []corev1.Container{
-		{Name: "sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
-			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{inference.GPUResource: resource.MustParse("1")}}},
-		{Name: "init", Resources: corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{inference.GPUResource: resource.MustParse("4")},
-		}},
+func TestGPUIndexDependsOnlyOnRequests(t *testing.T) {
+	pod := gpuPod("pending", "", 0)
+	if keys := gpuPodKeys(pod); len(keys) != 0 {
+		t.Fatalf("CPU-only Pod was indexed: %v", keys)
 	}
-	count, err := podGPUs(pod)
-	if err != nil || count != 5 {
-		t.Fatalf("effective scheduling request: count=%d err=%v", count, err)
+	pod.Spec.Overhead = corev1.ResourceList{kube.NVIDIAGPUResource: resource.MustParse("1")}
+	if !slices.Equal(gpuPodKeys(pod), []string{gpuRequested}) {
+		t.Fatal("unbound Pods with GPU overhead must be indexed")
 	}
 }
 
-func TestPodPhasesAndTerminalAllocationRelease(t *testing.T) {
+func TestEffectiveGPURequestsIncludeRestartableInitContainers(t *testing.T) {
+	f := newFixture(t, true)
+	pod := gpuPod("worker", "n0", 2)
+	pod.Spec.InitContainers = []corev1.Container{
+		{Name: "sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{kube.NVIDIAGPUResource: resource.MustParse("1")}}},
+		{Name: "init", Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{kube.NVIDIAGPUResource: resource.MustParse("4")},
+		}},
+	}
+	initOnly := gpuPod("init-only", "n0", 0)
+	initOnly.Namespace = "other"
+	initOnly.Spec.InitContainers = pod.Spec.InitContainers[:1]
+	createObjects(t, f.client, gpuNode("n0"), pod, initOnly)
+	allocations := collect(t, f).CapacityPools[0].NodeTypes[0].InUse[0].Allocations
+	if len(allocations) != 2 || allocations[0].AcceleratorCount != 1 || allocations[1].AcceleratorCount != 5 {
+		t.Fatalf("effective scheduling requests across namespaces: %v", allocations)
+	}
+}
+
+func TestLiveReplacementSuppliesBothViewsRegardlessOfPodOrder(t *testing.T) {
+	f := newFixture(t, false)
+	failed := lwsPod("failed", "n0", "0", 0, f)
+	failed.Status.Phase = corev1.PodFailed
+	pods := []corev1.Pod{*failed, *lwsPod("replacement", "n0", "0", 0, f), *lwsPod("peer", "n0", "0", 1, f)}
+	for range 2 {
+		jobs, pool, err := buildViews(f.profile.Spec, f.plan, []corev1.Node{*gpuNode("n0")}, pods, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := jobs[0].Ranks[0].Chains[0]
+		allocations := pool.NodeTypes[0].InUse[0].Allocations
+		if chain.Status.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_RUNNING || len(chain.Pods) != 2 || len(allocations) != 2 {
+			t.Fatalf("expected two live workers: chain=%v allocations=%v", chain, allocations)
+		}
+		for i, allocation := range allocations {
+			if allocation.ChainId != chain.ChainId || allocation.PodIndex != chain.Pods[i].PodIndex {
+				t.Fatalf("allocation does not match the observed worker: %v", allocation)
+			}
+		}
+		slices.Reverse(pods)
+	}
+}
+
+func TestTwoLiveWorkersCannotClaimTheSameSlot(t *testing.T) {
+	f := newFixture(t, false)
+	pods := []corev1.Pod{*lwsPod("a", "n0", "0", 0, f), *lwsPod("b", "n0", "0", 0, f)}
+	if _, _, err := buildViews(f.profile.Spec, f.plan, []corev1.Node{*gpuNode("n0")}, pods, nil); err == nil {
+		t.Fatal("two live Pods cannot be represented as a single worker")
+	}
+}
+
+func TestTerminalPodsReleaseAllocationsAndRetiredRanksDoNotBlockReports(t *testing.T) {
 	f := newFixture(t, true)
 	failed := ownPod(gpuPod("failed", "n0", 8), f)
 	failed.Status.Phase, failed.Status.Reason = corev1.PodFailed, "Evicted"
-	draining := ownPod(gpuPod("draining", "n0", 8), f)
-	draining.Finalizers = []string{"test/hold"}
-	createObjects(t, f.client, gpuNode("n0"), failed, draining)
-	if err := f.client.Delete(t.Context(), draining); err != nil {
-		t.Fatal(err)
+	retired := ownPod(gpuPod("retired", "n0", 8), f)
+	retired.Annotations[inference.RankAnnotation] = "removed"
+	retired.Status.Phase = corev1.PodFailed
+	createObjects(t, f.client, gpuNode("n0"), failed, retired)
+	snapshot := collect(t, f)
+	chains := snapshot.Jobs[0].Ranks[0].Chains
+	if len(chains) != 1 || chains[0].Status.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_FAILED || chains[0].Status.Reason != "Evicted" {
+		t.Fatalf("missing failure observation: %v", chains)
+	}
+	if occupancy := snapshot.CapacityPools[0].NodeTypes[0].InUse; len(occupancy) != 0 {
+		t.Fatalf("terminal pods retained allocations: %v", occupancy)
+	}
+}
+
+func TestDeletionImmediatelyReleasesPodsInBothViews(t *testing.T) {
+	f := newFixture(t, false)
+	old := lwsPod("old", "n0", "0", 0, f)
+	external := gpuPod("external", "n0", 4)
+	removed := lwsPod("removed", "n1", "1", 0, f)
+	cordoned := gpuNode("n1")
+	cordoned.Spec.Unschedulable = true
+	createObjects(t, f.client, gpuNode("n0"), cordoned, lwsPod("replacement", "", "0", 0, f))
+	for _, pod := range []*corev1.Pod{old, external, removed} {
+		pod.Finalizers = []string{"test/hold"}
+		createObjects(t, f.client, pod)
+		if err := f.client.Delete(t.Context(), pod); err != nil {
+			t.Fatal(err)
+		}
 	}
 	snapshot := collect(t, f)
 	chains := snapshot.Jobs[0].Ranks[0].Chains
-	if !slices.ContainsFunc(chains, func(chain *rm.ChainState) bool {
-		return chain.Status.Phase == rm.WorkloadPhase_WORKLOAD_PHASE_FAILED
-	}) || !slices.ContainsFunc(chains, func(chain *rm.ChainState) bool { return chain.Status.Reason == "Draining" }) {
-		t.Fatalf("missing failure/draining observation: %v", chains)
+	if len(chains) != 1 || len(chains[0].Pods) != 1 || chains[0].Pods[0].Status.Phase != rm.WorkloadPhase_WORKLOAD_PHASE_UNBOUND {
+		t.Fatalf("only the unbound replacement should remain: %v", chains)
 	}
-	occupancy := snapshot.CapacityPools[0].NodeTypes[0].InUse
-	if len(occupancy) != 1 || len(occupancy[0].Allocations) != 1 || occupancy[0].Allocations[0].ChainId != "draining" {
-		t.Fatalf("only the draining pod should retain its allocation: %v", occupancy)
+	nodeType := snapshot.CapacityPools[0].NodeTypes[0]
+	if nodeType.TotalCount != 1 || len(nodeType.InUse) != 0 || nodeType.ReservedForAutoscaling[0].AdditionalChains != 4 {
+		t.Fatalf("terminating pods should not affect capacity or reservations: %v", nodeType)
 	}
 }
 

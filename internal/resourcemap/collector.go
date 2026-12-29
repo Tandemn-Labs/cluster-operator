@@ -12,11 +12,14 @@ import (
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
 	"github.com/Tandemn-Labs/cluster-operator/internal/inference"
 	rm "github.com/Tandemn-Labs/tdcp/resource-map/bindings/go/v1alpha1"
+	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -42,12 +45,25 @@ var componentAPIs = func() map[string][]schema.GroupKind {
 
 // Collector reads one best-effort snapshot. Failed reads never become empty replacement maps.
 type Collector struct {
-	Reader client.Reader
+	Cache     client.Reader
+	APIReader client.Reader
 }
 
-// +kubebuilder:rbac:groups="",resources=nodes;pods,verbs=get;list
+// SetupCache registers the additional informers before the manager's initial cache sync.
+func SetupCache(ctx context.Context, c cache.Cache) error {
+	// Register Node informer
+	if _, err := c.GetInformer(ctx, &corev1.Node{}); err != nil {
+		return fmt.Errorf("watch nodes: %w", err)
+	}
+
+	// Register Pod informer
+	return c.IndexField(ctx, &corev1.Pod{}, gpuRequestIndex, gpuPodKeys)
+}
+
+// +kubebuilder:rbac:groups="",resources=nodes;pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list
 
+// Main snapshot producing function
 func (c *Collector) Collect(ctx context.Context, profile *plannerv1alpha1.ClusterProfile) (*rm.ClusterResourceMap, error) {
 	identity := profile.Spec.Cluster
 	if identity.ClusterID == "" || strings.ContainsRune(identity.ClusterID, 0) {
@@ -75,8 +91,10 @@ func (c *Collector) Collect(ctx context.Context, profile *plannerv1alpha1.Cluste
 	if err != nil {
 		return nil, err
 	}
+
+	// Get the ClusterPlan, checks that there exists only ONE ClusterPlan in the cluster
 	var plans plannerv1alpha1.ClusterPlanList
-	if err := c.Reader.List(ctx, &plans); err != nil {
+	if err := c.Cache.List(ctx, &plans); err != nil {
 		return nil, fmt.Errorf("list ClusterPlans: %w", err)
 	}
 	var plan *plannerv1alpha1.ClusterPlan
@@ -91,34 +109,86 @@ func (c *Collector) Collect(ctx context.Context, profile *plannerv1alpha1.Cluste
 		plan = candidate
 		snapshot.CurrentTick = max(snapshot.CurrentTick, uint64(plan.Spec.PlanID))
 	}
+
+	// Get node list filtered by label selector
 	var nodes corev1.NodeList
-	if err := c.Reader.List(ctx, &nodes, client.MatchingLabelsSelector{Selector: selector}); err != nil {
+	if err := c.Cache.List(ctx, &nodes, client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
+
 	var pods corev1.PodList
-	if err := c.Reader.List(ctx, &pods); err != nil {
+	if err := c.Cache.List(ctx, &pods, client.MatchingFields{gpuRequestIndex: gpuRequested}); err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
-	slices.SortFunc(nodes.Items, func(a, b corev1.Node) int { return strings.Compare(a.Name, b.Name) })
-	slices.SortFunc(pods.Items, func(a, b corev1.Pod) int {
-		return strings.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name)
-	})
-	jobs, allocations, err := c.jobs(ctx, plan, pods.Items)
+
+	readiness, err := c.dynamoReadiness(ctx, plan)
+	if err != nil {
+		return nil, err
+	}
+
+	jobs, pool, err := buildViews(profile.Spec, plan, nodes.Items, pods.Items, readiness)
 	if err != nil {
 		return nil, err
 	}
 	snapshot.Jobs = jobs
-	pool, err := capacity(profile.Spec, nodes.Items, pods.Items, plan, allocations)
-	if err != nil {
-		return nil, err
-	}
-	if err := reserveAutoscaling(pool, jobs); err != nil {
-		return nil, err
-	}
 	snapshot.CapacityPools = []*rm.CapacityPool{pool}
 	return snapshot, nil
 }
 
+func buildViews(
+	profile plannerv1alpha1.ClusterProfileSpec, plan *plannerv1alpha1.ClusterPlan,
+	nodes []corev1.Node, pods []corev1.Pod, readiness map[rankKey]metav1.Condition,
+) ([]*rm.JobState, *rm.CapacityPool, error) {
+	byNode := sourceNodes(nodes)
+	ranks := sourceRanks(plan)
+	if err := observePods(plan, pods, ranks, byNode); err != nil {
+		return nil, nil, err
+	}
+
+	// Produce Jobs first so reservations exclude every observed chain, including unbound ones.
+	jobs, err := buildJobs(ranks, readiness)
+	if err != nil {
+		return nil, nil, err
+	}
+	pool, err := capacity(profile, byNode, jobs)
+	if err != nil {
+		return nil, nil, err
+	}
+	return jobs, pool, nil
+}
+
+func (c *Collector) dynamoReadiness(ctx context.Context, plan *plannerv1alpha1.ClusterPlan) (map[rankKey]metav1.Condition, error) {
+	if plan == nil {
+		return nil, nil
+	}
+	readiness := make(map[rankKey]metav1.Condition)
+	for _, rank := range plan.Status.Ranks {
+		for _, reference := range rank.Resources {
+			if reference.Kind != "DynamoGraphDeployment" {
+				continue
+			}
+			dgd := &dynamov1beta1.DynamoGraphDeployment{}
+			key := client.ObjectKey{Namespace: reference.Namespace, Name: reference.Name}
+			if err := c.Cache.Get(ctx, key, dgd); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return nil, fmt.Errorf("read DGD %s: %w", key, err)
+			}
+			if !metav1.IsControlledBy(dgd, plan) {
+				return nil, fmt.Errorf("DGD %s is not owned by the source ClusterPlan", key)
+			}
+			condition := (inference.Dynamo{}).Readiness([]inference.Resource{{Key: reference.Key, Object: dgd}})
+			if condition.Status != metav1.ConditionTrue {
+				readiness[rankKey{rank.JobID, rank.RankID}] = condition
+			}
+		}
+	}
+	return readiness, nil
+}
+
+// Function to check what APIs are being served in the cluster right now
+// What APIs to check is based on what installed components are declared
 func (c *Collector) apiResources(
 	ctx context.Context, components []plannerv1alpha1.InstalledComponent, catalog map[string][]schema.GroupKind,
 ) ([]*rm.ApiResource, error) {
@@ -132,7 +202,7 @@ func (c *Collector) apiResources(
 		return nil, nil
 	}
 	var crds apiextensionsv1.CustomResourceDefinitionList
-	if err := c.Reader.List(ctx, &crds); err != nil {
+	if err := c.APIReader.List(ctx, &crds); err != nil {
 		return nil, fmt.Errorf("list CRDs for API resource discovery: %w", err)
 	}
 	var result []*rm.ApiResource
@@ -142,6 +212,7 @@ func (c *Collector) apiResources(
 		if _, ok := wanted[key]; !ok {
 			continue
 		}
+		// Exclude the specific API if its in deletion or if the CRD condition is NOT Established & True
 		if !crd.DeletionTimestamp.IsZero() || !slices.ContainsFunc(crd.Status.Conditions,
 			func(condition apiextensionsv1.CustomResourceDefinitionCondition) bool {
 				return condition.Type == apiextensionsv1.Established && condition.Status == apiextensionsv1.ConditionTrue
@@ -166,35 +237,18 @@ func (c *Collector) apiResources(
 	return result, nil
 }
 
-func reserveAutoscaling(pool *rm.CapacityPool, jobs []*rm.JobState) error {
-	types := make(map[string]*rm.NodeType, len(pool.NodeTypes))
-	for _, nodeType := range pool.NodeTypes {
-		types[nodeType.Id] = nodeType
-	}
+func reserveAutoscaling(types map[string]*rm.NodeType, jobs []*rm.JobState) error {
 	for _, job := range jobs {
 		for _, rank := range job.Ranks {
 			additional := int64(rank.MaxChains) - int64(len(rank.Chains))
+			requirementsByType := make(map[string][]*rm.PodRequirement)
 			for _, requirement := range rank.PodRequirements {
 				if requirement.PoolId != DefaultPoolID {
 					return fmt.Errorf("rank %s/%s uses unsupported capacity pool %q", job.JobId, rank.RankId, requirement.PoolId)
 				}
-				nodeType := types[requirement.NodeTypeId]
-				if nodeType == nil {
-					// Keep requirements addressable without inventing available capacity.
-					nodeType = &rm.NodeType{
-						Id: requirement.NodeTypeId, InstanceType: requirement.NodeTypeId,
-						AvailabilityModel: rm.AvailabilityModel_AVAILABILITY_MODEL_RESERVED,
-					}
-					types[nodeType.Id] = nodeType
-					pool.NodeTypes = append(pool.NodeTypes, nodeType)
+				if additional > 0 && types[requirement.NodeTypeId] != nil {
+					requirementsByType[requirement.NodeTypeId] = append(requirementsByType[requirement.NodeTypeId], requirement)
 				}
-			}
-			if additional <= 0 || len(rank.PodRequirements) == 0 {
-				continue
-			}
-			requirementsByType := make(map[string][]*rm.PodRequirement)
-			for _, requirement := range rank.PodRequirements {
-				requirementsByType[requirement.NodeTypeId] = append(requirementsByType[requirement.NodeTypeId], requirement)
 			}
 			for id, requirements := range requirementsByType {
 				nodeType := types[id]
@@ -205,11 +259,5 @@ func reserveAutoscaling(pool *rm.CapacityPool, jobs []*rm.JobState) error {
 			}
 		}
 	}
-	slices.SortFunc(pool.NodeTypes, func(a, b *rm.NodeType) int { return strings.Compare(a.Id, b.Id) })
 	return nil
-}
-
-func managedPod(pod *corev1.Pod, plan *plannerv1alpha1.ClusterPlan) bool {
-	return plan != nil && pod.Labels[inference.PlanUIDLabel] == string(plan.UID) &&
-		pod.Annotations[inference.JobIDAnnotation] != "" && pod.Annotations[inference.RankAnnotation] != ""
 }

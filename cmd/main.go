@@ -26,6 +26,7 @@ import (
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -36,6 +37,8 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -181,7 +184,11 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
+		Scheme: scheme,
+		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
+			&corev1.Node{}: {Transform: cache.TransformStripManagedFields()},
+			&corev1.Pod{}:  {Transform: cache.TransformStripManagedFields()},
+		}},
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
@@ -212,6 +219,11 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "clusterplan")
 		os.Exit(1)
 	}
+	ctx := ctrl.SetupSignalHandler()
+	if err := resourcemap.SetupCache(ctx, mgr.GetCache()); err != nil {
+		setupLog.Error(err, "Failed to set up resource map cache")
+		os.Exit(1)
+	}
 	connection, err := grpc.NewClient(resourceMapEndpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		setupLog.Error(err, "Failed to initialize resource map client")
@@ -223,7 +235,7 @@ func main() {
 		}
 	}()
 	if err := mgr.Add(&resourcemap.Reporter{
-		Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Cache: mgr.GetCache(),
+		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Cache: mgr.GetCache(),
 		Submitter: rm.NewResourceMapServiceClient(connection),
 	}); err != nil {
 		setupLog.Error(err, "Failed to register resource map reporter")
@@ -241,7 +253,7 @@ func main() {
 	}
 
 	setupLog.Info("Starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}

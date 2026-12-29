@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
+	"github.com/Tandemn-Labs/cluster-operator/internal/kube"
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -55,10 +56,10 @@ func TestDynamoRepairsExecutionDrift(t *testing.T) {
 		{"worker placement and parallelism", false, func(d *dynamov1beta1.DynamoGraphDeployment) {
 			worker := d.GetComponentByName(workerComponent)
 			worker.Multinode = &dynamov1beta1.MultinodeSpec{NodeCount: 3}
-			worker.PodTemplate.Spec.NodeSelector[InstanceTypeLabel] = "wrong-instance"
+			worker.PodTemplate.Spec.NodeSelector[corev1.LabelInstanceTypeStable] = "wrong-instance"
 			main := &worker.PodTemplate.Spec.Containers[0]
-			main.Resources.Requests[GPUResource] = resource.MustParse("1")
-			main.Resources.Limits[GPUResource] = resource.MustParse("1")
+			main.Resources.Requests[kube.NVIDIAGPUResource] = resource.MustParse("1")
+			main.Resources.Limits[kube.NVIDIAGPUResource] = resource.MustParse("1")
 		}},
 		{"frozen profile settings", false, func(d *dynamov1beta1.DynamoGraphDeployment) {
 			pod := d.GetComponentByName(workerComponent).PodTemplate

@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
+	"github.com/Tandemn-Labs/cluster-operator/internal/kube"
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -39,8 +40,6 @@ import (
 
 const (
 	DefaultDynamoProfile         = "default-dynamo-vllm"
-	InstanceTypeLabel            = "node.kubernetes.io/instance-type"
-	GPUResource                  = corev1.ResourceName("nvidia.com/gpu")
 	workerComponent              = "worker"
 	plannerComponent             = "planner"
 	plannerConfigArgument        = "--config"
@@ -108,7 +107,7 @@ func (Dynamo) Build(
 	if worker.Spec.NodeSelector == nil {
 		worker.Spec.NodeSelector = map[string]string{}
 	}
-	worker.Spec.NodeSelector[InstanceTypeLabel] = rank.NodeTypeID
+	worker.Spec.NodeSelector[corev1.LabelInstanceTypeStable] = rank.NodeTypeID
 
 	gpus := int64(requirements[0].AcceleratorCount)
 	var multinode *dynamov1beta1.MultinodeSpec
@@ -122,8 +121,8 @@ func (Dynamo) Build(
 	if resources.Limits == nil {
 		resources.Limits = corev1.ResourceList{}
 	}
-	resources.Requests[GPUResource] = *resource.NewQuantity(gpus, resource.DecimalSI)
-	resources.Limits[GPUResource] = *resource.NewQuantity(gpus, resource.DecimalSI)
+	resources.Requests[kube.NVIDIAGPUResource] = *resource.NewQuantity(gpus, resource.DecimalSI)
+	resources.Limits[kube.NVIDIAGPUResource] = *resource.NewQuantity(gpus, resource.DecimalSI)
 
 	planner := componentPod(plan, rank, profile.Dynamo.Planner)
 	// A Deployment rollout must stop the old planner before starting one with new bounds.
@@ -427,7 +426,7 @@ func validateDynamo(rank plannerv1alpha1.RankSpec, profile *plannerv1alpha1.Infe
 			return err
 		}
 	}
-	if instance, ok := profile.Dynamo.Worker.NodeSelector[InstanceTypeLabel]; ok && instance != rank.NodeTypeID {
+	if instance, ok := profile.Dynamo.Worker.NodeSelector[corev1.LabelInstanceTypeStable]; ok && instance != rank.NodeTypeID {
 		return fmt.Errorf("profile instance-type selector %q conflicts with node-type-id %q", instance, rank.NodeTypeID)
 	}
 	if profile.Dynamo.Planner.ServiceAccountName != "" {

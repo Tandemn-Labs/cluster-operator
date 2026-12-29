@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	plannerv1alpha1 "github.com/Tandemn-Labs/cluster-operator/api/v1alpha1"
+	"github.com/Tandemn-Labs/cluster-operator/internal/resourcemap"
 	"github.com/Tandemn-Labs/cluster-operator/test/utils"
 	// +kubebuilder:scaffold:imports
 )
@@ -53,6 +54,7 @@ var (
 	testEnv     *envtest.Environment
 	cfg         *rest.Config
 	k8sClient   client.Client
+	manager     ctrl.Manager
 	managerDone chan error
 )
 
@@ -99,7 +101,7 @@ var _ = BeforeSuite(func() {
 	Expect(k8sClient).NotTo(BeNil())
 
 	managerConfig := controllerConfig()
-	manager, err := ctrl.NewManager(managerConfig, ctrl.Options{
+	manager, err = ctrl.NewManager(managerConfig, ctrl.Options{
 		Scheme: scheme.Scheme, Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
@@ -107,6 +109,7 @@ var _ = BeforeSuite(func() {
 		Client: manager.GetClient(), Scheme: scheme.Scheme, WorkloadNamespace: testNamespace,
 	}
 	Expect(reconciler.SetupWithManager(manager)).To(Succeed())
+	Expect(resourcemap.SetupCache(ctx, manager.GetCache())).To(Succeed())
 	managerDone = make(chan error, 1)
 	go func() {
 		managerDone <- manager.Start(ctx)

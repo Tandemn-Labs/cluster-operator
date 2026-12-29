@@ -14,8 +14,18 @@ import (
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+type testCache struct {
+	client.Reader
+	cache.Informers
+}
+
+func (f fixture) reporter(submitter rm.ResourceMapServiceClient) *Reporter {
+	return &Reporter{Client: f.client, APIReader: f.client, Cache: testCache{Reader: f.client}, Submitter: submitter}
+}
 
 type recordingSubmitter struct {
 	rm.ResourceMapServiceClient
@@ -46,7 +56,7 @@ func (s *recordingSubmitter) SubmitClusterRM(
 func TestReporterPersistsCounterAcrossFailuresAndRestarts(t *testing.T) {
 	f := newFixture(t, true)
 	submitter := &recordingSubmitter{kube: f.client, err: status.Error(codes.Unavailable, "acknowledgement lost")}
-	reporter := &Reporter{Client: f.client, Reader: f.client, Submitter: submitter}
+	reporter := f.reporter(submitter)
 	if err := reporter.Report(t.Context()); status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected submission failure: %v", err)
 	}
@@ -59,7 +69,7 @@ func TestReporterPersistsCounterAcrossFailuresAndRestarts(t *testing.T) {
 		t.Fatalf("failure state was not durable: %v", profile.Status)
 	}
 	submitter.err = nil
-	restarted := &Reporter{Client: f.client, Reader: f.client, Submitter: submitter}
+	restarted := f.reporter(submitter)
 	if err := restarted.Report(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +104,8 @@ func (failedStatusWriter) Patch(context.Context, client.Object, client.Patch, ..
 func TestCounterPersistenceFailurePreventsSubmission(t *testing.T) {
 	f := newFixture(t, true)
 	submitter := &recordingSubmitter{}
-	reporter := &Reporter{Client: failedStatusClient{f.client}, Reader: f.client, Submitter: submitter}
+	reporter := f.reporter(submitter)
+	reporter.Client = failedStatusClient{f.client}
 	if err := reporter.Report(t.Context()); !errors.Is(err, errRead) || len(submitter.snapshots) != 0 {
 		t.Fatalf("failed counter checkpoint must prevent submission: err=%v snapshots=%d", err, len(submitter.snapshots))
 	}
@@ -109,7 +120,8 @@ func (failedListReader) List(context.Context, client.ObjectList, ...client.ListO
 func TestCollectionFailureDoesNotSubmitEmptyReplacement(t *testing.T) {
 	f := newFixture(t, true)
 	submitter := &recordingSubmitter{}
-	reporter := &Reporter{Client: f.client, Reader: failedListReader{f.client}, Submitter: submitter}
+	reporter := f.reporter(submitter)
+	reporter.Cache = testCache{Reader: failedListReader{}}
 	if err := reporter.Report(t.Context()); !errors.Is(err, errRead) || len(submitter.snapshots) != 0 {
 		t.Fatalf("failed collection should not replace capacity: err=%v snapshots=%d", err, len(submitter.snapshots))
 	}
@@ -119,7 +131,7 @@ func TestCounterAllocationRejectsReplacedProfile(t *testing.T) {
 	f := newFixture(t, true)
 	old := f.profile.DeepCopy()
 	old.UID = "old-profile"
-	reporter := &Reporter{Client: f.client, Reader: f.client}
+	reporter := f.reporter(nil)
 	if _, err := reporter.reserveCounter(t.Context(), old, 7); err == nil {
 		t.Fatal("a replaced profile must not reuse a collected snapshot's identity")
 	}
@@ -144,7 +156,7 @@ func TestCurrentTickDoesNotRegressAfterPlanRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	submitter := &recordingSubmitter{}
-	reporter := &Reporter{Client: f.client, Reader: f.client, Submitter: submitter}
+	reporter := f.reporter(submitter)
 	if err := reporter.Report(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +171,7 @@ func TestCounterExhaustionDoesNotWrap(t *testing.T) {
 	if err := f.client.Status().Update(t.Context(), f.profile); err != nil {
 		t.Fatal(err)
 	}
-	reporter := &Reporter{Client: f.client, Reader: f.client}
+	reporter := f.reporter(nil)
 	if _, err := reporter.reserveCounter(t.Context(), f.profile, 7); err == nil {
 		t.Fatal("counter overflow should be rejected")
 	}
@@ -173,7 +185,7 @@ func TestFailurePreservesLastSuccessfulSubmissionTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	submitter := &recordingSubmitter{err: errors.New("offline")}
-	reporter := &Reporter{Client: f.client, Reader: f.client, Submitter: submitter}
+	reporter := f.reporter(submitter)
 	if err := reporter.Report(t.Context()); err == nil {
 		t.Fatal("expected submission error")
 	}
