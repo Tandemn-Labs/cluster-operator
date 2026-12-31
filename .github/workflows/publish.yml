@@ -1,0 +1,56 @@
+name: Publish to GHCR
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/tandemn-labs/cluster-operator:${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+          checksum-policy: required
+
+      - name: Package the Helm chart
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Expected a version tag such as v0.1.0 or v0.1.0-rc.1"
+            exit 1
+          fi
+          make chart-package VERSION="${GITHUB_REF_NAME#v}"
+          if [[ -n "$(git status --porcelain -- config charts)" ]]; then
+            git status --short -- config charts
+            echo "::error::Run make chart-sync and commit the generated manifests."
+            exit 1
+          fi
+
+      - name: Build the manager image
+        run: |
+          docker build --platform linux/amd64 --tag "$IMAGE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+
+      - name: Push image and chart
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          echo "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          helm push "dist/cluster-operator-${GITHUB_REF_NAME#v}.tgz" oci://ghcr.io/tandemn-labs/charts

@@ -1,0 +1,10 @@
+apiVersion: v2
+name: cluster-operator
+description: Reconciles Tandemn ClusterPlans and reports cluster resources to the Tandemn control plane.
+type: application
+version: 0.1.0
+appVersion: "v0.1.0"
+sources:
+  - https://github.com/Tandemn-Labs/cluster-operator
+annotations:
+  org.opencontainers.image.source: https://github.com/Tandemn-Labs/cluster-operator

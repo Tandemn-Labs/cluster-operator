@@ -1,0 +1,12 @@
+{{- if .Values.defaultProfile.create }}
+{{- $profile := .Files.Get "files/default-dynamo-vllm.yaml" | fromYaml }}
+apiVersion: {{ $profile.apiVersion }}
+kind: {{ $profile.kind }}
+metadata:
+  name: {{ $profile.metadata.name }}
+  namespace: {{ .Values.workloadNamespace | quote }}
+  labels:
+    {{- include "cluster-operator.labels" . | nindent 4 }}
+spec:
+  {{- toYaml $profile.spec | nindent 2 }}
+{{- end }}

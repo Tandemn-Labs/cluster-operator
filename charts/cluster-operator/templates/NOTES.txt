@@ -1,0 +1,13 @@
+Check the manager:
+  kubectl rollout status deployment/{{ .Release.Name }}-controller-manager -n {{ .Release.Namespace }}
+
+Ensure Dynamo 1.7.0 watches {{ .Values.workloadNamespace }}. Apply your cluster's
+ClusterProfile/default separately, then check resource-map reporting:
+  kubectl wait --for=condition=Reporting clusterprofile/default --timeout=2m
+
+Use the same cluster-id in the ClusterPlan. Keep the ClusterProfile and its
+reporting counter across upgrades and reinstalls.
+
+Helm leaves the Tandemn CRDs in place on upgrade and uninstall. Before upgrading,
+set VERSION to the target chart version and apply its CRDs:
+  helm show crds oci://ghcr.io/tandemn-labs/charts/cluster-operator --version "$VERSION" | kubectl apply -f -

@@ -19,9 +19,11 @@ limitations under the License.
 package e2e
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -30,12 +32,13 @@ import (
 	"github.com/Tandemn-Labs/cluster-operator/test/utils"
 )
 
-var (
-	// managerImage is the manager image to be built and loaded for testing.
-	managerImage = "example.com/cluster-operator:v0.0.1"
-	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
-	shouldCleanupCertManager = false
+const (
+	chartVersion      = "0.1.0-e2e"
+	managerRepository = "example.com/cluster-operator"
+	managerImage      = managerRepository + ":v" + chartVersion
 )
+
+var shouldCleanupCertManager bool
 
 // TestE2E runs the e2e test suite to validate the solution in an isolated environment.
 // The default setup requires Kind and CertManager.
@@ -62,7 +65,23 @@ var _ = BeforeSuite(func() {
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
 
 	configureKubectlKubeRC()
+	// The suite deletes namespaces and CRDs, even when reusing an existing Kind cluster.
+	current, err := utils.Run(exec.Command("kubectl", "config", "current-context"))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(strings.TrimSpace(current)).To(Equal("kind-" + cmp.Or(os.Getenv("KIND_CLUSTER"), "kind")))
 	setupCertManager()
+
+	By("installing the pinned upstream DGD schema")
+	dynamoCRD, err := utils.DynamoCRDPath()
+	Expect(err).NotTo(HaveOccurred())
+	_, err = utils.Run(exec.Command("kubectl", "apply", "--server-side", "-f", dynamoCRD))
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func() {
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "crd", "dynamographdeployments.nvidia.com"))
+	})
+	_, err = utils.Run(exec.Command("kubectl", "wait", "--for=condition=Established", "--timeout=60s",
+		"crd/dynamographdeployments.nvidia.com"))
+	Expect(err).NotTo(HaveOccurred())
 })
 
 var _ = AfterSuite(func() {

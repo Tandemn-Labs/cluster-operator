@@ -1,0 +1,40 @@
+apiVersion: planner.tandemn.com/v1alpha1
+kind: ClusterPlan
+metadata:
+  name: clusterplan-sample
+spec:
+  plan-id: 3
+  cluster-id: e2e
+  ranks:
+    - type: online
+      job-id: chat
+      rank-id: multi-node
+      pool-id: default
+      node-type-id: g4-standard-384
+      model: Qwen/Qwen3-32B
+      min-chains: 1
+      max-chains: 5
+      parallelism:
+        tp: 4
+        pp: 2
+        same-node: false
+      executors:
+        engine: vllm
+        engine-version: "0.33.0"
+        framework: nvidia-dynamo
+    - type: online
+      job-id: assistant
+      rank-id: single-node
+      pool-id: default
+      node-type-id: g4-standard-384
+      model: Qwen/Qwen3-14B
+      min-chains: 1
+      max-chains: 3
+      parallelism:
+        tp: 8
+        pp: 1
+        same-node: true
+      executors:
+        engine: vllm
+        engine-version: "0.33.0"
+        framework: nvidia-dynamo

@@ -1,0 +1,26 @@
+image:
+  repository: ghcr.io/tandemn-labs/cluster-operator
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Pull secrets for the manager in the Helm release namespace.
+imagePullSecrets: []
+
+# Required: host:port reachable from the manager over a trusted network (plaintext gRPC).
+resourceMapEndpoint: ""
+
+# Existing namespace watched by Dynamo, used for InferenceProfiles and new workloads.
+workloadNamespace: default
+
+defaultProfile:
+  # Set false if default-dynamo-vllm is already managed outside Helm (e.g. by make install).
+  create: true
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 10m
+    memory: 128Mi

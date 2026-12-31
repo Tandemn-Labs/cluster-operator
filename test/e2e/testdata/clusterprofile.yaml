@@ -1,0 +1,13 @@
+apiVersion: planner.tandemn.com/v1alpha1
+kind: ClusterProfile
+metadata:
+  name: default
+spec:
+  cluster:
+    cluster-id: e2e
+    provider: kind
+  installed-components:
+    - name: nvidia-dynamo
+      version: "1.7.0"
+  node-discovery:
+    selector: {}

@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-metrics
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "cluster-operator.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "cluster-operator.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Chart.Name }}-metrics-reader
+  labels:
+    {{- include "cluster-operator.labels" . | nindent 4 }}
+rules:
+  {{- (.Files.Get "files/metrics_reader_role.yaml" | fromYaml).rules | toYaml | nindent 2 }}

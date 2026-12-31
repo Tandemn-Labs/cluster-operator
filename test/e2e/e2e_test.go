@@ -76,17 +76,6 @@ var _ = Describe("Manager", Ordered, func() {
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
-		By("installing the pinned upstream DGD schema")
-		dynamoCRD, err := utils.DynamoCRDPath()
-		Expect(err).NotTo(HaveOccurred())
-		cmd = exec.Command("kubectl", "apply", "--server-side", "-f", dynamoCRD)
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred())
-		cmd = exec.Command("kubectl", "wait", "--for=condition=Established", "--timeout=60s",
-			"crd/dynamographdeployments.nvidia.com")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred())
-
 		By("deploying the controller-manager")
 		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage),
 			"RESOURCE_MAP_ENDPOINT="+testResourceMapEndpoint)
@@ -111,9 +100,6 @@ var _ = Describe("Manager", Ordered, func() {
 
 		By("removing manager namespace")
 		cmd = exec.Command("kubectl", "delete", "ns", namespace)
-		_, _ = utils.Run(cmd)
-
-		cmd = exec.Command("kubectl", "delete", "crd", "dynamographdeployments.nvidia.com", "--ignore-not-found")
 		_, _ = utils.Run(cmd)
 	})
 
@@ -297,8 +283,7 @@ var _ = Describe("Manager", Ordered, func() {
 			DeferCleanup(func() {
 				_, _ = utils.Run(exec.Command("kubectl", "delete", "clusterplan", planName, "--ignore-not-found"))
 			})
-			_, err := utils.Run(exec.Command("kubectl", "apply", "-f",
-				"config/samples/planner_v1alpha1_clusterplan.yaml"))
+			_, err := utils.Run(exec.Command("kubectl", "apply", "-f", "test/e2e/testdata/clusterplan.yaml"))
 			Expect(err).NotTo(HaveOccurred())
 
 			var plan plannerv1alpha1.ClusterPlan
