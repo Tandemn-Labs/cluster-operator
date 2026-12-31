@@ -2,6 +2,8 @@
 
 The cluster operator has 2 key responsibilities: (A) Continuously reconcile the ClusterPlan into downstream framework-specific resources or built-in K8s resources; (B) Periodically produce the ClusterResourceMap (CRM) and submit it to the resource-map gRPC service in the Tandemn control plane.
 
+Overall, the cluster operator is made to be modular and adaptable, in order to accommodate different inference frameworks and execution engines.
+
 ## Reconciling the ClusterPlan
 
 The ClusterPlan is essentially a list of ranks. Each rank specifies the machine, the parallelism config, and the execution (framework + engine). The operator reconciles using a collection of adapters. For each rank, the operator chooses the appropriate framework adapter (e.g. Dynamo + vllm, llm-d + SGLang) to reconcile that rank and produce the downstream resources.

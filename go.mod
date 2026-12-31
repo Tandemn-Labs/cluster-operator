@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/Masterminds/semver/v3 v3.4.0
-	github.com/Tandemn-Labs/tdcp/resource-map v0.0.1
+	github.com/Tandemn-Labs/tdcp/resource-map v0.0.3
 	github.com/ai-dynamo/dynamo/deploy/operator v0.0.0-20261120221732-1a96a04cc606
 	github.com/onsi/ginkgo/v2 v2.32.0
 	github.com/onsi/gomega v1.42.1

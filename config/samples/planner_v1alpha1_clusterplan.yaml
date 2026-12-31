@@ -7,16 +7,16 @@ metadata:
   name: clusterplan-sample
 spec:
   plan-id: 3
-  cluster-id: gcp-us-east1-main
+  cluster-id: gke-test-us-central1
   ranks:
     - type: online
-      job-id: online-chat
-      rank-id: online-tp4-pp2
+      job-id: online-chat-1
+      rank-id: rank-1
       pool-id: default
-      node-type-id: g4-standard-384
+      node-type-id: g2-standard-48
       model: Qwen/Qwen3-32B
       min-chains: 1
-      max-chains: 5
+      max-chains: 1
       parallelism:
         tp: 4
         pp: 2
@@ -28,15 +28,15 @@ spec:
         engine-args:
           max-model-len: "32000"
     - type: online
-      job-id: online-assistant
-      rank-id: online-tp8-pp1
+      job-id: online-chat-2
+      rank-id: rank-1
       pool-id: default
-      node-type-id: g4-standard-384
+      node-type-id: g2-standard-48
       model: Qwen/Qwen3-14B
       min-chains: 1
-      max-chains: 3
+      max-chains: 1
       parallelism:
-        tp: 8
+        tp: 4
         pp: 1
         same-node: true
       executors:

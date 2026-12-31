@@ -200,12 +200,16 @@ func TestSourceRequirementsReserveWithoutSyntheticChains(t *testing.T) {
 
 func TestExistingPodsDriveChainsOccupancyAndReservations(t *testing.T) {
 	f := newFixture(t, false)
+	const zone0, zone1 = "us-east1-c", "us-east1-b"
+	n0, n1 := gpuNode("n0"), gpuNode("n1")
+	n0.Labels[corev1.LabelTopologyZone] = zone0
+	n1.Labels[corev1.LabelTopologyZone] = zone1
 	unbound := lwsPod("c2p0", "", "2", 0, f)
 	unbound.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{
 		Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: "Insufficient nvidia.com/gpu",
 	}}}
 	createObjects(t, f.client,
-		gpuNode("n0"), gpuNode("n1"), gpuNode("idle"),
+		n0, n1, gpuNode("idle"),
 		lwsPod("c0p0", "n0", "0", 0, f), lwsPod("c0p1", "n0", "0", 1, f),
 		lwsPod("c1p0", "n1", "1", 0, f), unbound,
 		gpuPod("external-gpu", "n1", 2), gpuPod("external-cpu", "n1", 0),
@@ -227,9 +231,17 @@ func TestExistingPodsDriveChainsOccupancyAndReservations(t *testing.T) {
 	if nodeType.TotalCount != 3 || len(nodeType.InUse) != 2 || nodeType.ReservedForAutoscaling[0].AdditionalChains != 2 {
 		t.Fatalf("incorrect allocation/reservation accounting: %v", nodeType)
 	}
+	wantZone := map[string]string{
+		rank.Chains[0].ChainId: zone0,
+		rank.Chains[1].ChainId: zone1,
+		externalID:             zone1,
+	}
 	var own, external int
 	for _, occupancy := range nodeType.InUse {
 		for _, allocation := range occupancy.Allocations {
+			if want := wantZone[allocation.ChainId]; occupancy.Zone != want {
+				t.Fatalf("zone for chain %q: got %q, want %q", allocation.ChainId, occupancy.Zone, want)
+			}
 			if allocation.JobId == externalID {
 				external++
 				if allocation.RankId != externalID || allocation.ChainId != externalID || allocation.AcceleratorCount != 2 {
@@ -325,10 +337,13 @@ func TestDiscoveryMetadataAndHeterogeneousTypeRejection(t *testing.T) {
 	delete(node.Labels, "cloud.google.com/gke-accelerator")
 	node.Labels["custom-gpu"] = "gpu-model"
 	f.profile.Spec.GCP = &plannerv1alpha1.GCPDiscoverySpec{AcceleratorModelLabel: "custom-gpu"}
-	createObjects(t, f.client, node)
+	createObjects(t, f.client, node, gpuPod("external", node.Name, 2))
 	nodeType := collect(t, f).CapacityPools[0].NodeTypes[0]
 	if nodeType.AcceleratorModel != "gpu-model" || nodeType.IntraNodeInterconnect != "custom" {
 		t.Fatalf("discovery settings were not honored: %v", nodeType)
+	}
+	if len(nodeType.InUse) != 1 || nodeType.InUse[0].Zone != "" {
+		t.Fatalf("node without a zone label should report an empty zone: %v", nodeType.InUse)
 	}
 	other := node.DeepCopy()
 	other.Name = "n1"

@@ -4,17 +4,17 @@ metadata:
   name: default
 spec:
   cluster:
-    cluster-id: gcp-us-east1-main
-    display-name: GCP inference cluster
+    cluster-id: gke-test-us-central1
+    display-name: gke-test-us-central1
     provider: gcp
-    region: us-east1
+    region: us-central1
   installed-components:
     - name: nvidia-dynamo
       version: "1.7.0"
   node-discovery:
     selector:
       matchLabels:
-        planner.tandemn.com/visible: "true"
+        planner.tandemn.com/discovery: "true"
   gcp: {}
   intra-node-interconnect-overrides:
     g4-standard-384: pcie-gen5

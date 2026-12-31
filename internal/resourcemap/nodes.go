@@ -82,7 +82,10 @@ func capacity(
 		if len(observed.allocations) == 0 {
 			continue
 		}
-		occupancy := &rm.NodeOccupancy{Allocations: observed.allocations}
+		occupancy := &rm.NodeOccupancy{
+			Allocations: observed.allocations,
+			Zone:        node.Labels[corev1.LabelTopologyZone],
+		}
 		if node.Spec.Unschedulable && observed.allocated < uint64(observed.gpus) {
 			// Block spare GPUs without double-counting real external allocations.
 			occupancy.Allocations = append(occupancy.Allocations,

@@ -122,6 +122,7 @@ var _ = Describe("ClusterProfile and CRM reporting", func() {
 		node := &corev1.Node{Name: "crm-test-node", Labels: map[string]string{
 			crmTestName: "true", corev1.LabelInstanceTypeStable: "g2-standard-96",
 			"cloud.google.com/gke-accelerator": "nvidia-l4",
+			corev1.LabelTopologyZone:           "us-central1-a",
 		}}
 		Expect(k8sClient.Create(ctx, node)).To(Succeed())
 		DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, node))).To(Succeed()) })
@@ -182,6 +183,7 @@ var _ = Describe("ClusterProfile and CRM reporting", func() {
 		nodeType := snapshot.CapacityPools[0].NodeTypes[0]
 		Expect(nodeType.TotalCount).To(Equal(uint32(1)))
 		Expect(nodeType.InUse).To(HaveLen(1))
+		Expect(nodeType.InUse[0].Zone).To(Equal("us-central1-a"))
 		Expect(nodeType.InUse[0].Allocations[0].JobId).To(Equal("external"))
 		Expect(nodeType.InUse[0].Allocations[0].AcceleratorCount).To(Equal(uint32(2)))
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(profile), profile)).To(Succeed())
