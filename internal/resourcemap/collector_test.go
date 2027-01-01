@@ -31,8 +31,8 @@ import (
 const (
 	testInstance      = "g4-standard-384"
 	testDynamoName    = "nvidia-dynamo"
-	testDynamoVersion = "1.7.0"
-	testEngineVersion = "0.33.0"
+	testDynamoVersion = "1.8.0"
+	testEngineVersion = "0.35.0"
 )
 
 type fixture struct {
@@ -83,7 +83,7 @@ func newFixture(t *testing.T, sameNode bool) fixture {
 				Profile: plannerv1alpha1.InferenceProfileSpec{
 					Framework: rank.Executors.Framework, Engine: rank.Executors.Engine, EngineVersion: rank.Executors.EngineVersion,
 					Dynamo: &plannerv1alpha1.DynamoProfileSpec{
-						RuntimeVersion: testDynamoVersion, Worker: plannerv1alpha1.DynamoComponentProfile{Image: "worker:1.7.0"},
+						RuntimeVersion: testDynamoVersion, Worker: plannerv1alpha1.DynamoComponentProfile{Image: "worker:1.8.0"},
 					},
 				},
 			},
@@ -677,7 +677,7 @@ func TestDeletionImmediatelyReleasesPodsInBothViews(t *testing.T) {
 
 func TestRuntimeVersionUsesSourceOverrideOrSemanticImageTag(t *testing.T) {
 	for _, tc := range []struct{ image, override, want string }{
-		{image: "registry:5000/worker:v1.7.0-dev@sha256:abc", want: testDynamoVersion},
+		{image: "registry:5000/worker:v1.8.0-dev@sha256:abc", want: testDynamoVersion},
 		{image: "worker:latest", want: ""},
 		{image: "registry:5000/worker", want: ""},
 		{image: "worker@sha256:abc", override: "1.8.0", want: "1.8.0"},

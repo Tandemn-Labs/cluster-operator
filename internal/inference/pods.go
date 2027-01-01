@@ -22,7 +22,7 @@ func DynamoPodIdentity(pod *corev1.Pod, requirementCount int) (string, uint32, e
 		return string(pod.UID), 0, nil
 	}
 
-	// These label contracts match LWS v0.10.0 and Grove API v0.2.0-beta1.
+	// These label contracts match LWS v0.10.0 and Grove API v0.2.1-beta1.
 	const lwsPrefix = "leaderworkerset.sigs.k8s.io/"
 	var chainID, indexText string
 	if set := pod.Labels[lwsPrefix+"name"]; set != "" {

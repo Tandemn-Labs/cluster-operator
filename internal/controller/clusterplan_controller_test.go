@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	testEngineVersion = "0.33.0"
+	testEngineVersion = "0.35.0"
 	testReadyReason   = "TestReady"
 )
 
@@ -188,7 +188,7 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		worker.Multinode = &dynamov1beta1.MultinodeSpec{NodeCount: 3}
 		worker.PodTemplate.Spec.NodeSelector[corev1.LabelInstanceTypeStable] = "wrong-instance"
 		main := &worker.PodTemplate.Spec.Containers[0]
-		main.Image = "example.com/wrong:1.7.0"
+		main.Image = "example.com/wrong:1.8.0"
 		main.Args = []string{"--model", "wrong/model"}
 		main.Resources.Requests[kube.NVIDIAGPUResource] = resource.MustParse("1")
 		main.Resources.Limits[kube.NVIDIAGPUResource] = resource.MustParse("1")
@@ -196,7 +196,7 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 		drifted.GetComponentByName("planner").PodTemplate.Spec.Containers[0].Args[1] = "{"
 		drifted.Labels["team"] = "wrong"
 		drifted.Annotations[inference.RankAnnotation] = "wrong-rank"
-		drifted.Annotations["nvidia.com/dynamo-operator-origin-version"] = "1.7.0"
+		drifted.Annotations["nvidia.com/dynamo-operator-origin-version"] = "1.8.0"
 		Expect(k8sClient.Patch(ctx, drifted, client.MergeFrom(autoscaled))).To(Succeed())
 
 		Eventually(func(g Gomega) {
@@ -205,7 +205,7 @@ var _ = Describe("ClusterPlan reconciliation", func() {
 			g.Expect(equality.Semantic.DeepEqual(repaired.Spec, autoscaled.Spec)).To(BeTrue())
 			g.Expect(repaired.Labels["team"]).To(Equal("inference"))
 			g.Expect(repaired.Annotations[inference.RankAnnotation]).To(Equal(plan.Spec.Ranks[0].RankID))
-			g.Expect(repaired.Annotations["nvidia.com/dynamo-operator-origin-version"]).To(Equal("1.7.0"))
+			g.Expect(repaired.Annotations["nvidia.com/dynamo-operator-origin-version"]).To(Equal("1.8.0"))
 		}).Should(Succeed())
 		waitPlanCondition(plan, "Ready", metav1.ConditionFalse)
 		Expect(meta.FindStatusCondition(plan.Status.Ranks[0].Conditions, "Ready").Status).To(Equal(metav1.ConditionUnknown))

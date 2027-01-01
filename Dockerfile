@@ -1,6 +1,6 @@
 # Build the manager binary
-# Override BASE_IMAGE to build from another registry, e.g. docker.io/library/golang:1.27.3
-ARG BASE_IMAGE=golang:1.27.3
+# Override BASE_IMAGE to build from another registry, e.g. docker.io/library/golang:1.27.5
+ARG BASE_IMAGE=golang:1.27.5
 FROM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH

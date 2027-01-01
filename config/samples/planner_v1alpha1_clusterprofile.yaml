@@ -10,7 +10,7 @@ spec:
     region: us-central1
   installed-components:
     - name: nvidia-dynamo
-      version: "1.7.0"
+      version: "1.8.0"
   node-discovery:
     selector:
       matchLabels:

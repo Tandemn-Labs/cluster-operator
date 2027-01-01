@@ -2,9 +2,10 @@ Tandemn cluster operator
 
 Install once per cluster. The manager needs a Linux amd64 node, cluster-wide
 RBAC, and a reachable resource-map endpoint on a trusted network or tunnel
-(plaintext gRPC). Install Dynamo Operator 1.7.0 and its CRDs first. Dynamo
-must watch the existing workload namespace. Serving requires the NVIDIA
-Device Plugin; multi-node ranks also require Grove or LeaderWorkerSet.
+(plaintext gRPC). Install Dynamo Operator 1.8.0 and its CRDs first. Dynamo
+must watch the existing workload namespace. The default vLLM 0.35.0 profile
+requires the NVIDIA Device Plugin and a driver compatible with CUDA 13.2.
+Multi-node ranks also require Grove v0.2.1-beta1 or later, or LeaderWorkerSet.
 
 Installation
 

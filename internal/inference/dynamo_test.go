@@ -43,26 +43,26 @@ func testRank() plannerv1alpha1.RankSpec {
 		NodeTypeID: "gpu-instance", Model: "Qwen/Qwen3-0.6B", MinChains: 3, MaxChains: 5,
 		Parallelism: plannerv1alpha1.ParallelismSpec{TP: 4, PP: 2, SameNode: true},
 		Executors: plannerv1alpha1.ExecutorSpec{
-			Framework: "nvidia-dynamo", Engine: testEngine, EngineVersion: "0.33.0",
+			Framework: "nvidia-dynamo", Engine: testEngine, EngineVersion: "0.35.0",
 		},
 	}
 }
 
 func testProfile() *plannerv1alpha1.InferenceProfileSpec {
 	return &plannerv1alpha1.InferenceProfileSpec{
-		Framework: "nvidia-dynamo", Engine: testEngine, EngineVersion: "0.33.0",
+		Framework: "nvidia-dynamo", Engine: testEngine, EngineVersion: "0.35.0",
 		Dynamo: &plannerv1alpha1.DynamoProfileSpec{
-			RuntimeVersion: "1.7.0",
-			Frontend:       plannerv1alpha1.DynamoComponentProfile{Image: "frontend:1.7.0"},
+			RuntimeVersion: "1.8.0",
+			Frontend:       plannerv1alpha1.DynamoComponentProfile{Image: "frontend:1.8.0"},
 			Planner: plannerv1alpha1.DynamoComponentProfile{
-				Image: "planner:1.7.0",
+				Image: "planner:1.8.0",
 				Env:   []corev1.EnvVar{{Name: "PROMETHEUS_ENDPOINT", Value: "http://metrics:9090"}},
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
 				},
 			},
 			Worker: plannerv1alpha1.DynamoComponentProfile{
-				Image:        "worker:1.7.0",
+				Image:        "worker:1.8.0",
 				NodeSelector: map[string]string{"zone": "test-zone"},
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},

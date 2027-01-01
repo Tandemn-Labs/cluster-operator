@@ -49,7 +49,7 @@ func TestDynamoRepairsExecutionDrift(t *testing.T) {
 		}},
 		{"worker image and arguments", false, func(d *dynamov1beta1.DynamoGraphDeployment) {
 			main := &d.GetComponentByName(workerComponent).PodTemplate.Spec.Containers[0]
-			main.Image = "wrong:1.7.0"
+			main.Image = "wrong:1.8.0"
 			main.Command = []string{"sh", "-c"}
 			main.Args = []string{"run another model"}
 		}},
@@ -76,7 +76,7 @@ func TestDynamoRepairsExecutionDrift(t *testing.T) {
 		{"planner rollout and image", false, func(d *dynamov1beta1.DynamoGraphDeployment) {
 			pod := d.GetComponentByName(plannerComponent).PodTemplate
 			pod.Annotations[deploymentStrategyAnnotation] = "RollingUpdate"
-			pod.Spec.Containers[0].Image = "wrong-planner:1.7.0"
+			pod.Spec.Containers[0].Image = "wrong-planner:1.8.0"
 		}},
 		{"planner execution and bounds", false, func(d *dynamov1beta1.DynamoGraphDeployment) {
 			d.GetComponentByName(plannerComponent).PodTemplate.Spec.Containers[0].Args[1] =
@@ -118,7 +118,7 @@ func TestDynamoRepairsExecutionDrift(t *testing.T) {
 			live.UID = "live-uid"
 			live.Generation = 7
 			live.Finalizers = []string{"nvidia.com/finalizer"}
-			live.Annotations["nvidia.com/dynamo-operator-origin-version"] = "1.7.0"
+			live.Annotations["nvidia.com/dynamo-operator-origin-version"] = "1.8.0"
 			live.GetComponentByName(workerComponent).Replicas = new(int32(4))
 			live.Status.ObservedGeneration = 6
 			expected := live.DeepCopy()

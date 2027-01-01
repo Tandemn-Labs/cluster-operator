@@ -1,7 +1,7 @@
 Check the manager:
   kubectl rollout status deployment/{{ .Release.Name }}-controller-manager -n {{ .Release.Namespace }}
 
-Ensure Dynamo 1.7.0 watches {{ .Values.workloadNamespace }}. Apply your cluster's
+Ensure Dynamo 1.8.0 watches {{ .Values.workloadNamespace }}. Apply your cluster's
 ClusterProfile/default separately, then check resource-map reporting:
   kubectl wait --for=condition=Reporting clusterprofile/default --timeout=2m
 

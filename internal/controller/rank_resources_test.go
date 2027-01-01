@@ -43,7 +43,7 @@ var errInjectedWrite = errors.New("injected write failure")
 
 const (
 	unitWorkloadNamespace = "workloads"
-	unitWorkerImage       = "worker:1.7.0"
+	unitWorkerImage       = "worker:1.8.0"
 )
 
 type writeFailures struct {
@@ -191,9 +191,9 @@ func fakeReconciler(t *testing.T) (*ClusterPlanReconciler, *plannerv1alpha1.Clus
 		Spec: plannerv1alpha1.InferenceProfileSpec{
 			Framework: "nvidia-dynamo", Engine: "vllm", EngineVersion: testEngineVersion,
 			Dynamo: &plannerv1alpha1.DynamoProfileSpec{
-				RuntimeVersion: "1.7.0",
-				Frontend:       plannerv1alpha1.DynamoComponentProfile{Image: "frontend:1.7.0"},
-				Planner:        plannerv1alpha1.DynamoComponentProfile{Image: "planner:1.7.0"},
+				RuntimeVersion: "1.8.0",
+				Frontend:       plannerv1alpha1.DynamoComponentProfile{Image: "frontend:1.8.0"},
+				Planner:        plannerv1alpha1.DynamoComponentProfile{Image: "planner:1.8.0"},
 				Worker:         plannerv1alpha1.DynamoComponentProfile{Image: unitWorkerImage},
 			},
 		},
@@ -441,7 +441,7 @@ func TestDriftRepairFailureIsRecordedAndRecovers(t *testing.T) {
 	uid := dgd.UID
 	worker := dgd.GetComponentByName("worker")
 	worker.Replicas = new(int32(4))
-	worker.PodTemplate.Spec.Containers[0].Image = "drifted:1.7.0"
+	worker.PodTemplate.Spec.Containers[0].Image = "drifted:1.8.0"
 	if err := writes.Update(ctx, dgd); err != nil {
 		t.Fatal(err)
 	}
